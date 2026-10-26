@@ -341,6 +341,7 @@ class LedgerDialog(QDialog):
         self.ptbl.verticalHeader().setVisible(False)
         self.ptbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.ptbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.ptbl.doubleClicked.connect(self._open_purchase)
         root.addWidget(self.ptbl, 1)
 
         root.addWidget(QLabel("Payments"))
@@ -350,6 +351,7 @@ class LedgerDialog(QDialog):
         self.mtbl.verticalHeader().setVisible(False)
         self.mtbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.mtbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.mtbl.doubleClicked.connect(self._open_payment)
         root.addWidget(self.mtbl, 1)
 
         self.rlbl = QLabel("Returns to supplier (debit notes)")
@@ -360,6 +362,7 @@ class LedgerDialog(QDialog):
         self.rtbl.verticalHeader().setVisible(False)
         self.rtbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.rtbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.rtbl.doubleClicked.connect(self._open_return)
         root.addWidget(self.rtbl, 1)
 
         foot = QHBoxLayout()
@@ -437,6 +440,71 @@ class LedgerDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except Exception as exc:
             QMessageBox.warning(self, "Print failed", str(exc))
+
+    # --- row drill-down: open the full purchase / payment / return -------
+    def _open_purchase(self, index) -> None:
+        """Double-click a purchase row → open its full detail (items, totals)."""
+        rows = (self._data or {}).get("purchases", [])
+        row = index.row()
+        if not (0 <= row < len(rows)):
+            return
+        pid = rows[row].get("id")
+        if pid is None:
+            return
+        # Lazy imports: purchases_view imports from this module, so importing it
+        # at module load would create a circular import.
+        from ..controllers.purchase_controller import PurchaseController
+        from .purchases_view import PurchaseDetailDialog
+        try:
+            data = PurchaseController(self.controller.ctx).get(pid)
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open", str(exc))
+            return
+        PurchaseDetailDialog(data, self.controller.fmt, self.controller.ctx).exec()
+
+    def _open_payment(self, index) -> None:
+        """Double-click a payment row → show its detail. A supplier payment is a
+        single amount/method/note (no line items), so a summary is the full
+        record."""
+        rows = (self._data or {}).get("payments", [])
+        row = index.row()
+        if not (0 <= row < len(rows)):
+            return
+        p = rows[row]
+        fmt = self.controller.fmt
+        QMessageBox.information(
+            self, "Payment detail",
+            f"Date: {(p.get('date') or '')[:16]}\n"
+            f"Amount: {fmt(p.get('amount') or 0)}\n"
+            f"Method: {p.get('method') or '—'}\n"
+            f"Notes: {p.get('notes') or '—'}")
+
+    def _open_return(self, index) -> None:
+        """Double-click a return row → open its full detail (items returned)."""
+        rows = (self._data or {}).get("returns", [])
+        row = index.row()
+        if not (0 <= row < len(rows)):
+            return
+        rid = rows[row].get("id")
+        if rid is None:
+            return
+        from ..controllers.purchase_controller import PurchaseController
+        fmt = self.controller.fmt
+        try:
+            d = PurchaseController(self.controller.ctx).get_return(rid)
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open", str(exc))
+            return
+        lines = "\n".join(
+            f"  • {it['product_name']}   ×{it['qty']}   @ "
+            f"{fmt(it['unit_cost_minor'])}   = {fmt(it['line_total_minor'])}"
+            for it in d.get("items", [])) or "  (no line items)"
+        QMessageBox.information(
+            self, f"Return to {d.get('supplier_name')}",
+            f"Date: {(d.get('return_date') or '')[:16]}\n"
+            f"Supplier: {d.get('supplier_name')}\n"
+            f"Note: {d.get('notes') or '—'}\n\nItems:\n{lines}\n\n"
+            f"Total: {fmt(d.get('total_minor') or 0)}")
 
     def _on_toggle(self) -> None:
         on = not self.all_cb.isChecked()
