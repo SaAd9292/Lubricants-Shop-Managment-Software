@@ -91,7 +91,13 @@ class PayableService:
         date_from/date_to (YYYY-MM-DD, inclusive) filter only the listed rows and
         the per-period subtotals. The headline 'balance' is always the TRUE current
         balance across ALL time — a date filter changes what you see, never what is
-        owed."""
+        owed.
+
+        'opening_balance' is what was owed at the start of the period: the opening
+        balance on the supplier record (carried in from paper, so it counts as
+        before every transaction) plus everything dated before date_from.
+        'closing_balance' = opening_balance + purchased − paid − returned, i.e.
+        what was owed at the end of the period."""
         sup = self.db.query_one(
             "SELECT id, name, phone, COALESCE(opening_debt_minor,0) AS opening "
             "FROM suppliers WHERE id = ?", (supplier_id,))
@@ -145,9 +151,30 @@ class PayableService:
             "WHERE supplier_id = ?", (supplier_id,))["a"]
         balance = opening + all_purch["t"] - all_purch["p"] - all_pay - all_ret
 
+        # balance brought forward: record opening + all activity before date_from
+        brought_forward = opening
+        if date_from:
+            lo = date_from[:10]
+            pre_purch = self.db.query_one(
+                "SELECT COALESCE(SUM(total_minor - amount_paid_minor),0) a "
+                "FROM purchases WHERE supplier_id = ? AND substr(purchase_date,1,10) < ?",
+                (supplier_id, lo))["a"]
+            pre_pay = self.db.query_one(
+                "SELECT COALESCE(SUM(amount_minor),0) a FROM supplier_payments "
+                "WHERE supplier_id = ? AND substr(payment_date,1,10) < ?",
+                (supplier_id, lo))["a"]
+            pre_ret = self.db.query_one(
+                "SELECT COALESCE(SUM(total_minor),0) a FROM purchase_returns "
+                "WHERE supplier_id = ? AND substr(return_date,1,10) < ?",
+                (supplier_id, lo))["a"]
+            brought_forward += pre_purch - pre_pay - pre_ret
+
         return {"supplier": dict(sup), "purchases": purchases, "payments": payments,
                 "returns": returns, "purchased": purchased, "paid": paid,
-                "returned": returned, "opening": opening, "balance": balance}
+                "returned": returned, "opening": opening,
+                "opening_balance": brought_forward,
+                "closing_balance": brought_forward + purchased - paid - returned,
+                "balance": balance}
 
     def list_payments(self, *, date_from: str | None = None,
                       date_to: str | None = None) -> dict[str, Any]:

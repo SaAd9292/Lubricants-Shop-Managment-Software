@@ -103,6 +103,25 @@ def main() -> int:
     led_now = pay.supplier_ledger(sid, date_from="2000-01-01")  # open-ended to today
     check(len(led_now["purchases"]) == 2, "open-ended range includes today's purchases")
 
+    print("\n[payables] ledger opening balance brought forward")
+    so = sup_s.create({"name": "Opening Co", "opening_debt_minor": 50000})
+    pay.record_payment(so, 10000, method="Cash", payment_date="2026-01-05")
+    pay.record_payment(so, 5000, method="Cash", payment_date="2026-02-10")
+    all_led = pay.supplier_ledger(so)
+    check(all_led["opening_balance"] == 50000,
+          "all dates: opening balance = the record's opening (50000)")
+    check(all_led["closing_balance"] == all_led["balance"] == 35000,
+          "all dates: closing = current balance (35000)")
+    feb = pay.supplier_ledger(so, date_from="2026-02-01", date_to="2026-02-28")
+    check(feb["opening_balance"] == 40000,
+          "Feb: opening = record opening − January payment (40000)")
+    check(len(feb["payments"]) == 1 and feb["closing_balance"] == 35000,
+          "Feb: only the Feb payment listed, closing 35000")
+    jan = pay.supplier_ledger(so, date_from="2026-01-01", date_to="2026-01-31")
+    check(jan["opening_balance"] == 50000 and jan["closing_balance"] == 40000,
+          "Jan: closing (40000) is Feb's opening")
+    check(jan["balance"] == 35000, "headline balance stays all-time")
+
     print("\n[payables] edit a purchase header (amount paid / supplier)")
     sid2 = sup_s.create({"name": "Reassign Co"})
     p_id = pu.create_purchase(supplier_id=sid, amount_paid_minor=0,
