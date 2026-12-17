@@ -497,6 +497,10 @@ class CustomerLedgerDialog(QDialog):
              decreases what they owe.
     Balance = the running amount owed after each entry.
 
+    With a date range picked, the ledger opens with an "Opening balance" row:
+    everything owed before the From date (including the opening balance on the
+    customer record), and the running balance continues from it.
+
     This is purely the money view; a customer's PURCHASE history (what products
     they bought) is a separate screen. Recording a recovery lives on the Cash
     Recovery sidebar screen."""
@@ -518,6 +522,31 @@ class CustomerLedgerDialog(QDialog):
         self.balance_lbl = QLabel("")
         self.balance_lbl.setStyleSheet("font-size:16px; font-weight:700;")
         root.addWidget(self.balance_lbl)
+
+        # --- date filter bar (same shape as the supplier ledger's) ---
+        fbar = QHBoxLayout()
+        self.all_cb = QCheckBox("All dates")
+        self.all_cb.setChecked(True)
+        self.all_cb.stateChanged.connect(self._on_toggle)
+        fbar.addWidget(self.all_cb)
+        fbar.addWidget(QLabel("From"))
+        self.d_from = QDateEdit()
+        self.d_from.setCalendarPopup(True)
+        self.d_from.setDisplayFormat("dd MMM yyyy")
+        self.d_from.setDate(QDate.currentDate().addMonths(-1))
+        self.d_from.setEnabled(False)
+        self.d_from.dateChanged.connect(lambda _=None: self._refresh())
+        fbar.addWidget(self.d_from)
+        fbar.addWidget(QLabel("To"))
+        self.d_to = QDateEdit()
+        self.d_to.setCalendarPopup(True)
+        self.d_to.setDisplayFormat("dd MMM yyyy")
+        self.d_to.setDate(QDate.currentDate())
+        self.d_to.setEnabled(False)
+        self.d_to.dateChanged.connect(lambda _=None: self._refresh())
+        fbar.addWidget(self.d_to)
+        fbar.addStretch(1)
+        root.addLayout(fbar)
 
         root.addWidget(QLabel("Ledger — debit (charged) and credit (paid)"))
         self.tbl = QTableWidget(0, 5)
@@ -556,8 +585,24 @@ class CustomerLedgerDialog(QDialog):
         bar.addWidget(close_btn)
         root.addLayout(bar)
 
+    def _range(self) -> tuple[str | None, str | None]:
+        if self.all_cb.isChecked():
+            return None, None
+        return (self.d_from.date().toString("yyyy-MM-dd"),
+                self.d_to.date().toString("yyyy-MM-dd"))
+
+    def _on_toggle(self) -> None:
+        on = not self.all_cb.isChecked()
+        self.d_from.setEnabled(on)
+        self.d_to.setEnabled(on)
+        self._refresh()
+
+    def _load(self) -> dict:
+        df, dt = self._range()
+        return self.controller.ledger(self.customer_id, date_from=df, date_to=dt)
+
     def _refresh(self) -> None:
-        data = self.controller.ledger(self.customer_id)
+        data = self._load()
         cust = data["customer"]
         fmt = self.controller.fmt
         self.head.setText(cust["name"]
@@ -569,9 +614,25 @@ class CustomerLedgerDialog(QDialog):
             % ("#dc2626" if bal > 0 else "#16a34a"))
 
         entries = self._ledger_entries(data)
-        self.tbl.setRowCount(len(entries))
-        running = 0
-        for r, (dt, details, debit, credit) in enumerate(entries):
+        df, _dt = self._range()
+        running = int(data.get("opening_balance", 0))
+        offset = 1 if df else 0
+        self.tbl.setRowCount(len(entries) + offset)
+        if df:
+            # first row: balance brought forward from before the From date
+            od = QTableWidgetItem(df)
+            ol = QTableWidgetItem("Opening balance")
+            f = ol.font(); f.setBold(True); ol.setFont(f)
+            ob = _money_item(fmt(running))
+            ob.setFont(f)
+            ob.setForeground(QColor("#dc2626" if running > 0 else "#16a34a"))
+            self.tbl.setItem(0, 0, od)
+            self.tbl.setItem(0, 1, ol)
+            self.tbl.setItem(0, 2, QTableWidgetItem(""))
+            self.tbl.setItem(0, 3, QTableWidgetItem(""))
+            self.tbl.setItem(0, 4, ob)
+        for i, (dt, details, debit, credit) in enumerate(entries):
+            r = i + offset
             running += debit - credit
             self.tbl.setItem(r, 0, QTableWidgetItem(dt))
             self.tbl.setItem(r, 1, QTableWidgetItem(details))
@@ -588,10 +649,16 @@ class CustomerLedgerDialog(QDialog):
             self.tbl.setItem(r, 4, bcell)
 
         debit_total = data.get("charged_total", 0) + data.get("payout_total", 0)
-        self.totals_lbl.setText(
-            f"Total debit (sales + payouts):  {fmt(debit_total)}"
-            f"      Total credit (recoveries + returns):  {fmt(data.get('paid_total', 0))}"
-            f"      Balance owed:  {fmt(bal)}")
+        text = (f"Total debit (sales + payouts):  {fmt(debit_total)}"
+                f"      Total credit (recoveries + returns):  "
+                f"{fmt(data.get('paid_total', 0))}")
+        if df:
+            text = (f"Opening balance:  {fmt(data.get('opening_balance', 0))}      "
+                    + text
+                    + f"      Closing balance:  {fmt(data.get('closing_balance', 0))}")
+        else:
+            text += f"      Balance owed:  {fmt(bal)}"
+        self.totals_lbl.setText(text)
 
     @staticmethod
     def _ledger_entries(data: dict) -> list[tuple]:
@@ -609,7 +676,9 @@ class CustomerLedgerDialog(QDialog):
         for p in data["payments"]:
             method = p.get("method") or ""
             is_return = bool(p.get("return_id")) or method == "Return credit"
-            if is_return:
+            if (p.get("ref") or "").startswith("Opening"):   # advance carried in
+                detail = p["ref"]
+            elif is_return:
                 detail = "Return credit"
             else:
                 detail = "Recovery" + (f" ({method})" if method else "")
@@ -630,10 +699,15 @@ class CustomerLedgerDialog(QDialog):
         """Build a generic report dict (printable PDF / Excel) for this
         customer's ledger. Debit/Credit/Balance are pre-formatted strings so the
         zero side of each row prints blank rather than 'Rs 0.00'."""
-        data = self.controller.ledger(self.customer_id)
+        data = self._load()
         cust = data["customer"]
         fmt = self.controller.fmt
-        rows, running = [], 0
+        df, dt_to = self._range()
+        running = int(data.get("opening_balance", 0))
+        rows = []
+        if df:
+            rows.append({"date": df, "details": "Opening balance", "debit": "",
+                         "credit": "", "balance": fmt(running)})
         for dt, details, debit, credit in self._ledger_entries(data):
             running += debit - credit
             rows.append({
@@ -650,17 +724,26 @@ class CustomerLedgerDialog(QDialog):
             {"key": "balance", "label": "Balance", "align": "right"},
         ]
         sub = cust["name"] + (f"  ·  {cust['phone']}" if cust.get("phone") else "")
+        if df:
+            sub += f"  ·  {df} to {dt_to}"
+        summary = [
+            {"label": "Total debit (charged)",
+             "value": data.get("charged_total", 0) + data.get("payout_total", 0),
+             "money": True},
+            {"label": "Total credit (paid)", "value": data.get("paid_total", 0),
+             "money": True},
+        ]
+        if df:
+            summary.insert(0, {"label": "Opening balance",
+                               "value": data.get("opening_balance", 0), "money": True})
+            summary.append({"label": "Closing balance",
+                            "value": data.get("closing_balance", 0), "money": True})
+        summary.append({"label": "Balance owed (today)" if df else "Balance owed",
+                        "value": data.get("balance", 0), "money": True})
         return {
             "key": "customer_ledger", "title": "Customer Ledger",
             "subtitle": sub, "columns": columns, "rows": rows,
-            "orientation": "portrait",
-            "summary": [
-                {"label": "Total debit (charged)", "value": data.get("charged_total", 0),
-                 "money": True},
-                {"label": "Total credit (paid)", "value": data.get("paid_total", 0),
-                 "money": True},
-                {"label": "Balance owed", "value": data.get("balance", 0), "money": True},
-            ],
+            "orientation": "portrait", "summary": summary,
         }
 
     def _export(self, fmt: str) -> None:

@@ -399,11 +399,17 @@ class LedgerDialog(QDialog):
         rets = [{"date": r["date"], "amount": r["amount"],
                  "notes": r.get("notes") or ""} for r in d.get("returns", [])]
         summary = [
+            {"label": "Opening balance", "value": d.get("opening_balance", 0),
+             "money": True},
             {"label": "Purchased", "value": d.get("purchased", 0), "money": True},
             {"label": "Paid", "value": d.get("paid", 0), "money": True}]
         if d.get("returned", 0):
             summary.append({"label": "Returned", "value": d["returned"], "money": True})
-        summary.append({"label": "Balance owed", "value": d.get("balance", 0),
+        if df is not None:
+            summary.append({"label": "Closing balance",
+                            "value": d.get("closing_balance", 0), "money": True})
+        summary.append({"label": "Balance owed (today)" if df is not None
+                        else "Balance owed", "value": d.get("balance", 0),
                         "money": True})
         return {
             "key": "supplier_ledger", "title": f"Supplier Ledger — {name}",
@@ -523,10 +529,13 @@ class LedgerDialog(QDialog):
         fmt = self.controller.fmt
 
         scope = "all time" if df is None else f"{df} → {dt}"
-        summ = (f"Purchased: {fmt(data['purchased'])}    Paid: {fmt(data['paid'])}    ")
+        summ = (f"Opening balance: {fmt(data.get('opening_balance', 0))}    "
+                f"Purchased: {fmt(data['purchased'])}    Paid: {fmt(data['paid'])}    ")
         if data.get("returned", 0):
             summ += f"Returned: {fmt(data['returned'])}    "
-        summ += (f"({scope})      "
+        if df is not None:
+            summ += f"Closing balance: {fmt(data.get('closing_balance', 0))}    "
+        summ += (f"({scope})\n"
                  f"Current balance owed: {fmt(data['balance'])}")
         self.summary.setText(summ)
 

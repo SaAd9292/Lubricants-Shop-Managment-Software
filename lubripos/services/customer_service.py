@@ -336,16 +336,24 @@ class CustomerService:
                  pid, customer_id, amount_minor)
         return pid
 
-    def debt_ledger(self, customer_id: int) -> dict[str, Any]:
+    def debt_ledger(self, customer_id: int, *, date_from: str | None = None,
+                    date_to: str | None = None) -> dict[str, Any]:
         """Full, date-ordered money ledger for one customer, covering EVERY kind
         of transaction:
           * Udhaar (credit) sales  -> they owe more   (debit, +)
-          * Opening balance        -> they owe more   (debit, +)
+          * Opening balance        -> + if they owed us, − if they had an
+                                      advance with us (from the customer record)
           * Recoveries (payments)  -> they owe less    (credit, −)
           * Return credits         -> they owe less    (credit, −)
           * Payouts (cash back)    -> they owe more    (debit, +)  (settles our
                                       debt when they were in credit)
-        balance = charged + paid_out − paid, matching balance_owed()."""
+
+        date_from/date_to (YYYY-MM-DD, inclusive) narrow the listed rows and the
+        period totals. Everything dated BEFORE date_from is rolled up into
+        'opening_balance' (balance brought forward, which includes the opening
+        balance on the customer record), so a running balance started from it
+        ends at 'closing_balance'. 'balance' is always the TRUE current balance
+        across all time, matching balance_owed()."""
         cust = self.get(customer_id)
         charges = [dict(r) for r in self.db.query(
             "SELECT s.id, substr(s.sale_date,1,16) AS date, s.invoice_no AS ref, "
@@ -353,14 +361,6 @@ class CustomerService:
             "s.grand_total_minor AS amount FROM sales s "
             "WHERE s.customer_id = ? AND s.status='completed' "
             "AND s.payment_method='Debt' ORDER BY s.sale_date", (customer_id,))]
-        opening = int(cust.get("opening_debt_minor") or 0)
-        if opening > 0:
-            charges.insert(0, {"id": None,
-                               "date": (cust.get("opening_debt_date")
-                                        or cust.get("created_at") or "")[:16],
-                               "ref": "Opening balance (from paper)",
-                               "notes": "",
-                               "amount": opening})
         payments = [dict(r) for r in self.db.query(
             "SELECT id, substr(payment_date,1,16) AS date, method, notes, "
             "amount_minor AS amount, return_id FROM customer_payments "
@@ -369,13 +369,48 @@ class CustomerService:
             "SELECT id, substr(payout_date,1,16) AS date, method, notes, "
             "amount_minor AS amount FROM customer_payouts "
             "WHERE customer_id = ? ORDER BY payout_date", (customer_id,))]
+        # The record's opening balance is a dated ledger line like any other: a
+        # debt sits with the charges, an advance (negative) with the credits.
+        opening = int(cust.get("opening_debt_minor") or 0)
+        if opening:
+            line = {"id": None,
+                    "date": (cust.get("opening_debt_date")
+                             or cust.get("created_at") or "")[:16],
+                    "ref": "Opening balance (from paper)",
+                    "notes": "", "amount": abs(opening)}
+            if opening > 0:
+                charges.insert(0, line)
+            else:
+                payments.insert(0, dict(line, method="", return_id=None))
+
+        balance = (sum(c["amount"] for c in charges)
+                   + sum(po["amount"] for po in payouts)
+                   - sum(p["amount"] for p in payments))
+
+        lo = (date_from or "")[:10] or None
+        hi = (date_to or "")[:10] or None
+
+        def _before(rows):
+            return [r for r in rows if lo and (r["date"] or "")[:10] < lo]
+
+        def _within(rows):
+            return [r for r in rows
+                    if not (lo and (r["date"] or "")[:10] < lo)
+                    and not (hi and (r["date"] or "")[:10] > hi)]
+
+        brought_forward = (sum(c["amount"] for c in _before(charges))
+                           + sum(po["amount"] for po in _before(payouts))
+                           - sum(p["amount"] for p in _before(payments)))
+        charges, payments, payouts = _within(charges), _within(payments), _within(payouts)
         charged = sum(c["amount"] for c in charges)
         paid = sum(p["amount"] for p in payments)
         paid_out = sum(po["amount"] for po in payouts)
         return {"customer": cust, "charges": charges, "payments": payments,
                 "payouts": payouts, "charged_total": charged, "paid_total": paid,
                 "payout_total": paid_out,
-                "balance": charged + paid_out - paid}
+                "opening_balance": brought_forward,
+                "closing_balance": brought_forward + charged + paid_out - paid,
+                "balance": balance}
 
     def get_payment(self, payment_id: int) -> dict[str, Any]:
         """Full detail of one repayment (for its receipt): customer, amount,

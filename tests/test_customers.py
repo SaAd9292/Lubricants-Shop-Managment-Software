@@ -169,6 +169,41 @@ def main() -> int:
     check(led["balance"] == -3000 and led["balance"] == cs.balance_owed(poid),
           "ledger balance includes payouts and matches balance_owed")
 
+    print("\n[ledger] opening balance brought forward for a date range")
+    bf = cs.create({"name": "Brought Forward", "opening_debt_minor": 100000,
+                    "opening_debt_date": "2026-01-01"})
+    bfid = bf["id"] if isinstance(bf, dict) else bf
+    cs.record_payment(bfid, 30000, method="Cash", payment_date="2026-02-10 10:00:00")
+    cs.record_payment(bfid, 20000, method="Cash", payment_date="2026-03-15 10:00:00")
+    cs.record_payout(bfid, 1000, method="Cash", payout_date="2026-03-20 10:00:00")
+    allr = cs.debt_ledger(bfid)
+    check(allr["opening_balance"] == 0 and allr["closing_balance"] == allr["balance"],
+          "all dates: no brought-forward, closing = balance")
+    mar = cs.debt_ledger(bfid, date_from="2026-03-01", date_to="2026-03-31")
+    check(mar["opening_balance"] == 70000,
+          "March: opening = record opening 100000 − Feb recovery 30000")
+    check(len(mar["charges"]) == 0 and len(mar["payments"]) == 1
+          and len(mar["payouts"]) == 1, "March: only March rows listed")
+    check(mar["closing_balance"] == 51000 == mar["balance"] == cs.balance_owed(bfid),
+          "March: closing 51000 matches balance_owed")
+    jan = cs.debt_ledger(bfid, date_from="2026-01-01", date_to="2026-01-31")
+    check(jan["opening_balance"] == 0 and len(jan["charges"]) == 1
+          and jan["closing_balance"] == 100000,
+          "range starting on the opening date lists it as a row instead")
+
+    print("\n[ledger] an advance (negative opening) appears on the ledger")
+    adv = cs.create({"name": "Advance Holder", "opening_debt_minor": -5000,
+                     "opening_debt_date": "2026-01-01"})
+    advid = adv["id"] if isinstance(adv, dict) else adv
+    al = cs.debt_ledger(advid)
+    check(any((p.get("ref") or "").startswith("Opening") for p in al["payments"]),
+          "advance listed as a credit line")
+    check(al["balance"] == -5000 == cs.balance_owed(advid),
+          "ledger balance (−5000) matches balance_owed")
+    check(cs.debt_ledger(advid, date_from="2026-06-01",
+                         date_to="2026-06-30")["opening_balance"] == -5000,
+          "advance carried into a later range's opening balance")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

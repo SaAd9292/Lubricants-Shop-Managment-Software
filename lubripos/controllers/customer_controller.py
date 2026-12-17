@@ -47,8 +47,10 @@ class CustomerController:
     def balance_owed(self, customer_id: int) -> int:
         return self.customers.balance_owed(customer_id)
 
-    def ledger(self, customer_id: int) -> dict[str, Any]:
-        return self.customers.debt_ledger(customer_id)
+    def ledger(self, customer_id: int, *, date_from: str | None = None,
+               date_to: str | None = None) -> dict[str, Any]:
+        return self.customers.debt_ledger(
+            customer_id, date_from=date_from, date_to=date_to)
 
     def record_payment(self, customer_id: int, amount_major: float, *,
                        method: str | None = None, account_id: int | None = None,
