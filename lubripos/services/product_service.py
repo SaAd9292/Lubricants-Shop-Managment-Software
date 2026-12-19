@@ -199,8 +199,12 @@ class ProductService:
                 (product_id,
                  changed.get("purchase_price_minor", current["purchase_price_minor"]),
                  changed.get("sale_price_minor", current["sale_price_minor"]), user_id))
+        details: dict[str, Any] = {"fields": list(changed)}
+        if "stock_qty" in changed:   # lets the Product History ledger show it
+            details["stock_from"] = current["stock_qty"]
+            details["stock_to"] = changed["stock_qty"]
         self.audit.record(action="UPDATE", user_id=user_id, entity_type="product",
-                          entity_id=product_id, details={"fields": list(changed)})
+                          entity_id=product_id, details=details)
         log.info("Updated product id=%s fields=%s", product_id, list(changed))
 
     def set_active(self, product_id: int, active: bool,

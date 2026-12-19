@@ -122,6 +122,18 @@ def main() -> int:
           "Jan: closing (40000) is Feb's opening")
     check(jan["balance"] == 35000, "headline balance stays all-time")
 
+    print("\n[payables] ledger is one combined statement with a running balance")
+    ent = feb["entries"]
+    check(ent[0]["kind"] == "opening" and ent[0]["balance"] == 40000,
+          "first entry is the opening balance (40000)")
+    check([e["kind"] for e in ent[1:]] == ["payment"] and ent[-1]["balance"] == 35000,
+          "Feb entries: the payment, running balance closes at 35000")
+    allent = all_led["entries"]
+    check([e["kind"] for e in allent] == ["opening", "payment", "payment"],
+          "all dates: opening then both payments, oldest first")
+    check(allent[-1]["balance"] == all_led["closing_balance"],
+          "running balance ends on the closing balance")
+
     print("\n[payables] edit a purchase header (amount paid / supplier)")
     sid2 = sup_s.create({"name": "Reassign Co"})
     p_id = pu.create_purchase(supplier_id=sid, amount_paid_minor=0,
@@ -175,6 +187,13 @@ def main() -> int:
     led2 = pay.supplier_ledger(sidr)
     check(led2["returned"] == 20000 and len(led2["returns"]) == 1, "ledger shows the return")
     check(led2["balance"] == 80000, "ledger balance reflects the return")
+    kinds = [e["kind"] for e in led2["entries"]]
+    check(kinds == ["opening", "purchase", "return"]
+          and led2["entries"][-1]["balance"] == 80000,
+          "combined ledger: purchase then return, balance 80000")
+    pe = led2["entries"][1]
+    check(pe["purchased"] == 100000 and pe["paid"] is None,
+          "credit purchase row: purchased 100000, nothing paid")
     try:
         pu.create_purchase_return(supplier_id=sidr,
                                   items=[{"product_id": rpid, "qty": 999, "unit_cost_minor": 5000}])

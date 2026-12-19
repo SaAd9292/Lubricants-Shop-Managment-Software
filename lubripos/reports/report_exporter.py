@@ -231,10 +231,12 @@ def to_pdf(report: dict[str, Any], company: dict[str, Any], output_path: str | P
         line = []
         for c in cols:
             val = row.get(c["key"])
-            if c.get("money"):
-                txt = format_money(int(val or 0), symbol, mu)
+            if val is None:
+                txt = ""
+            elif c.get("money"):
+                txt = format_money(int(val), symbol, mu)
             else:
-                txt = "" if val is None else str(val)
+                txt = str(val)
             line.append(Paragraph(txt, cell))
         table_data.append(line)
 
@@ -397,7 +399,9 @@ def to_xlsx(report: dict[str, Any], company: dict[str, Any], output_path: str | 
         for j, c in enumerate(cols, start=1):
             val = row.get(c["key"])
             cell = ws.cell(r, j)
-            if c.get("money"):
+            if c.get("money") and val is None:
+                cell.value = None
+            elif c.get("money"):
                 cell.value = float(Decimal(int(val or 0)) / mu)
                 cell.number_format = money_fmt
                 cell.alignment = Alignment(horizontal="right")
