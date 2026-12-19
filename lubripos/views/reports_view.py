@@ -139,6 +139,8 @@ class ReportsView(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        # Purchases report: double-click a line to open that whole purchase.
+        self.table.cellDoubleClicked.connect(self._open_row)
         root.addWidget(self.table, 1)
 
         # Daily Sales uses a multi-panel "day close" grid instead of the flat
@@ -193,7 +195,7 @@ class ReportsView(QWidget):
         self.date_from.setVisible(show_from)
         self.lbl_to.setVisible(show_to)
         self.date_to.setVisible(show_to)
-        show_brand = key in ("stock", "product_list")
+        show_brand = key in ("stock", "product_list", "purchases")
         show_product = key in ("stock", "product_history")
         self.lbl_brand.setVisible(show_brand)
         self.f_brand.setVisible(show_brand)
@@ -216,6 +218,9 @@ class ReportsView(QWidget):
                               "stock ledger (purchases, sales, returns, adjustments).")
         elif key == "product_list":
             self.hint.setText("Pick a brand to print just that brand's list, or All brands.")
+        elif key == "purchases":
+            self.hint.setText("Uses the From-To date range (inclusive). Brand is optional. "
+                              "Double-click a line to open that purchase.")
         else:
             self.hint.setText(hints.get(mode, ""))
 
@@ -238,7 +243,8 @@ class ReportsView(QWidget):
         if self._mode() == "range" and d_to < d_from:
             QMessageBox.warning(self, "Invalid range", "'To' date is before 'From' date.")
             return
-        brand_id = self.f_brand.currentData() if key in ("stock", "product_list") else None
+        brand_id = (self.f_brand.currentData()
+                    if key in ("stock", "product_list", "purchases") else None)
         product_id = (self._selected_product_id()
                       if key in ("stock", "product_history") else None)
         if key == "product_history" and product_id is None:
@@ -254,6 +260,29 @@ class ReportsView(QWidget):
         self._render(self._report)
         for b in (self.pdf_btn, self.xlsx_btn, self.print_btn):
             b.setEnabled(True)
+
+    def _open_row(self, row: int, _col: int) -> None:
+        """Purchases report: open the full purchase (all items, totals) for the
+        double-clicked line. Other reports have no drill-down."""
+        if not self._report or self._report.get("key") != "purchases":
+            return
+        first = self.table.item(row, 0)
+        pid = first.data(Qt.UserRole) if first is not None else None
+        if pid is None:
+            return
+        # Lazy imports: avoid loading the purchases screen until needed.
+        from ..controllers.purchase_controller import PurchaseController
+        from .purchases_view import PurchaseDetailDialog
+        try:
+            data = PurchaseController(self.ctx).get(int(pid))
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open purchase", str(exc))
+            return
+        if not data:
+            QMessageBox.information(self, "Purchase not found",
+                                    "That purchase no longer exists.")
+            return
+        PurchaseDetailDialog(data, self.controller.fmt, self.ctx).exec()
 
     def _show_only(self, widget) -> None:
         """Show one render surface (table / dayclose / sections) and hide the
@@ -292,6 +321,8 @@ class ReportsView(QWidget):
                 else:
                     text = self.controller.fmt(val) if col.get("money") else str(val)
                 item = QTableWidgetItem(text)
+                if c == 0 and row.get("purchase_id") is not None:
+                    item.setData(Qt.UserRole, row["purchase_id"])
                 if col.get("align") == "right":
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, item)

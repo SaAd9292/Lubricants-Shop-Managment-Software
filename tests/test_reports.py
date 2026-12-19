@@ -114,6 +114,8 @@ def main() -> int:
     check(prow["qty"] == 10 and prow["unit_cost"] == 24000
           and prow["line_total"] == 10 * 24000 and prow["product"],
           "purchase report is itemized (product + unit cost + line total)")
+    check(prow.get("purchase_id"), "each purchase line carries its purchase_id (for drill-down)")
+
 
     print("\n[report] expenses")
     e = rs.expenses(today, today)
@@ -226,6 +228,27 @@ def main() -> int:
     check(drawer.get("Customer payouts") == -4000, "cash drawer deducts the cash payout")
 
     ctx.shutdown()
+    print("\n[report] purchases — brand filter")
+    zic = db.execute("INSERT INTO brands(name) VALUES ('ZIC-T')").lastrowid
+    shell = db.execute("INSERT INTO brands(name) VALUES ('SHELL-T')").lastrowid
+    db.execute("UPDATE products SET brand_id=? WHERE id=?", (zic, a))
+    db.execute("UPDATE products SET brand_id=? WHERE id=?", (shell, b))
+    purchases.create_purchase(supplier_id=sid,
+                              items=[{"product_id": b, "qty": 4, "unit_cost_minor": 21000}])
+    allp = rs.purchases(today, today)
+    check(len(allp["rows"]) == 2 and allp["title"] == "Purchase Report",
+          "no brand: all lines, plain title")
+    zp = rs.purchases(today, today, brand_id=zic)
+    zsm = {s["label"]: s["value"] for s in zp["summary"]}
+    check([r["product"] for r in zp["rows"]] == ["Prod A"], "ZIC filter keeps only ZIC lines")
+    check(zsm["Line items"] == 1 and zsm["Total purchased"] == 10 * 24000,
+          "brand-filtered totals only count that brand")
+    check(zp["title"] == "ZIC-T Purchase Report", "title names the brand")
+    sp = rs.purchases(today, today, brand_id=shell)
+    ssm = {s["label"]: s["value"] for s in sp["summary"]}
+    check(ssm["Total qty purchased"] == 4 and ssm["Total purchased"] == 4 * 21000,
+          "other brand's totals")
+
     n = sum(_r)
     print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

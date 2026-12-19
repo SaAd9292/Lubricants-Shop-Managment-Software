@@ -185,3 +185,16 @@ class FlowLayout(QLayout):
             x = next_x
             line_h = max(line_h, h)
         return y + line_h - rect.y()
+
+
+def resize_within_screen(widget, width: int, height: int) -> None:
+    """Resize to width x height, but never larger than ~90% x 85% of the
+    available screen (so a roomy default still fits a small laptop)."""
+    from PySide6.QtGui import QGuiApplication
+    screen = widget.screen() or QGuiApplication.primaryScreen()
+    if screen is None:
+        widget.resize(width, height)
+        return
+    geo = screen.availableGeometry()
+    widget.resize(min(width, int(geo.width() * 0.9)),
+                  min(height, int(geo.height() * 0.85)))

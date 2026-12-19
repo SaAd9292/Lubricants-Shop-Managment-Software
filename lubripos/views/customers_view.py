@@ -22,7 +22,7 @@ from ..app_context import AppContext
 from ..controllers.customer_controller import CustomerController
 from ..reports.report_exporter import to_pdf, to_xlsx
 from ..services.column_presets import ColumnPresetStore
-from ..ui.widgets import DataTable, number_rows
+from ..ui.widgets import DataTable, number_rows, resize_within_screen
 from .column_select_dialog import ColumnSelectDialog
 
 PAGE_SIZE = 25
@@ -101,11 +101,12 @@ class CustomersView(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().sectionClicked.connect(self._on_sort)
-        self.table.doubleClicked.connect(lambda: self._open_history())
+        # double-click opens the customer's money ledger (Purchase history has its button)
+        self.table.doubleClicked.connect(lambda: self._open_ledger())
         root.addWidget(self.table, 1)
 
         hint_row = QHBoxLayout()
-        hint = QLabel("Double-click a customer to see their purchase history.")
+        hint = QLabel("Double-click a customer to open their ledger.")
         hint.setObjectName("Muted")
         hint_row.addWidget(hint)
         hint_row.addStretch(1)
@@ -510,7 +511,12 @@ class CustomerLedgerDialog(QDialog):
         self.controller = controller
         self.customer_id = customer_id
         self.setWindowTitle("Customer ledger")
-        self.resize(720, 520)
+        # a normal OS window: minimise / maximise / resize
+        self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
+                            | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(720, 480)
+        resize_within_screen(self, 1100, 720)
         self._build()
         self._refresh()
 
@@ -554,8 +560,12 @@ class CustomerLedgerDialog(QDialog):
             ["Date", "Details", "Debit", "Credit", "Balance"])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        # double-click a row to open what it came from (invoice, return, payment)
+        self.tbl.cellDoubleClicked.connect(self._open_entry)
+        self._row_refs: list = []
         root.addWidget(self.tbl, 1)
 
         # totals strip under the table
@@ -563,8 +573,8 @@ class CustomerLedgerDialog(QDialog):
         self.totals_lbl.setObjectName("Muted")
         root.addWidget(self.totals_lbl)
 
-        hint = QLabel("To record a payment, use the Cash Recovery screen in the "
-                      "sidebar.")
+        hint = QLabel("Double-click a row to open its details. To record a payment, "
+                      "use the Cash Recovery screen in the sidebar.")
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -618,6 +628,7 @@ class CustomerLedgerDialog(QDialog):
         running = int(data.get("opening_balance", 0))
         offset = 1 if df else 0
         self.tbl.setRowCount(len(entries) + offset)
+        self._row_refs = ([None] if df else []) + [e[4] for e in entries]
         if df:
             # first row: balance brought forward from before the From date
             od = QTableWidgetItem(df)
@@ -631,7 +642,7 @@ class CustomerLedgerDialog(QDialog):
             self.tbl.setItem(0, 2, QTableWidgetItem(""))
             self.tbl.setItem(0, 3, QTableWidgetItem(""))
             self.tbl.setItem(0, 4, ob)
-        for i, (dt, details, debit, credit) in enumerate(entries):
+        for i, (dt, details, debit, credit, _ref) in enumerate(entries):
             r = i + offset
             running += debit - credit
             self.tbl.setItem(r, 0, QTableWidgetItem(dt))
@@ -662,8 +673,10 @@ class CustomerLedgerDialog(QDialog):
 
     @staticmethod
     def _ledger_entries(data: dict) -> list[tuple]:
-        """One date-ordered list of (date, details, debit_minor, credit_minor)
-        covering every transaction type:
+        """One date-ordered list of (date, details, debit_minor, credit_minor,
+        ref) covering every transaction type. ``ref`` says what the row came
+        from so a double-click can open it: ("sale", id), ("return", id),
+        ("payment", row), ("payout", row) or None (opening balance):
           udhaar sales + opening + payouts -> debit  (owe more)
           recoveries + return credits      -> credit (owe less)."""
         entries = []
@@ -672,7 +685,8 @@ class CustomerLedgerDialog(QDialog):
             details = ref if ref.startswith("Opening") else f"Udhaar sale — Invoice {ref}"
             if c.get("notes"):                      # the sale's description/paper no
                 details = (details + " — " + c["notes"]).strip(" —")
-            entries.append((c["date"], details, int(c["amount"]), 0))
+            ref = ("sale", c["id"]) if c.get("id") else None
+            entries.append((c["date"], details, int(c["amount"]), 0, ref))
         for p in data["payments"]:
             method = p.get("method") or ""
             is_return = bool(p.get("return_id")) or method == "Return credit"
@@ -684,15 +698,62 @@ class CustomerLedgerDialog(QDialog):
                 detail = "Recovery" + (f" ({method})" if method else "")
             if p.get("notes"):
                 detail = (detail + " — " + p["notes"]).strip(" —")
-            entries.append((p["date"], detail, 0, int(p["amount"])))
+            if not p.get("id"):
+                pref = None                                  # opening advance
+            elif p.get("return_id"):
+                pref = ("return", p["return_id"])
+            else:
+                pref = ("payment", p)
+            entries.append((p["date"], detail, 0, int(p["amount"]), pref))
         for po in data.get("payouts", []):
             method = po.get("method") or ""
             detail = "Paid out (cash back)" + (f" ({method})" if method else "")
             if po.get("notes"):
                 detail = (detail + " — " + po["notes"]).strip(" —")
-            entries.append((po["date"], detail, int(po["amount"]), 0))
+            entries.append((po["date"], detail, int(po["amount"]), 0, ("payout", po)))
         entries.sort(key=lambda e: e[0])
         return entries
+
+    def _open_entry(self, row: int, _col: int = 0) -> None:
+        """Open the record behind a ledger row: an udhaar sale opens its
+        invoice, a return credit opens the return (items refunded), and a
+        recovery or payout shows its amount / method / account / note."""
+        if not (0 <= row < len(self._row_refs)):
+            return
+        ref = self._row_refs[row]
+        if ref is None:
+            return                       # opening balance: nothing behind it
+        kind, val = ref
+        ctx = self.controller.ctx
+        fmt = self.controller.fmt
+        try:
+            if kind == "sale":
+                from .sale_receipt_dialog import SaleReceiptDialog
+                SaleReceiptDialog(ctx, int(val)).exec()
+            elif kind == "return":
+                from ..controllers.sale_controller import SaleController
+                from .returns_view import ReturnDetailDialog
+                detail = SaleController(ctx).return_detail(int(val))
+                ReturnDetailDialog(detail, fmt, self).exec()
+            elif kind == "payment":
+                d = self.controller.customers.get_payment(int(val["id"]))
+                account = d.get("account_name") or ""
+                QMessageBox.information(
+                    self, "Recovery detail",
+                    f"Date: {(d.get('payment_date') or '')[:16]}\n"
+                    f"Amount received: {fmt(d.get('amount_minor') or 0)}\n"
+                    f"Method: {d.get('method') or '—'}"
+                    + (f"  ({account})" if account else "") + "\n"
+                    f"Note: {d.get('notes') or '—'}")
+            elif kind == "payout":
+                QMessageBox.information(
+                    self, "Payout detail",
+                    f"Date: {(val.get('date') or '')[:16]}\n"
+                    f"Paid back to customer: {fmt(val.get('amount') or 0)}\n"
+                    f"Method: {val.get('method') or '—'}\n"
+                    f"Note: {val.get('notes') or '—'}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open", str(exc))
 
     # -- print / export ----------------------------------------------
     def _report(self) -> dict:
@@ -708,7 +769,7 @@ class CustomerLedgerDialog(QDialog):
         if df:
             rows.append({"date": df, "details": "Opening balance", "debit": "",
                          "credit": "", "balance": fmt(running)})
-        for dt, details, debit, credit in self._ledger_entries(data):
+        for dt, details, debit, credit, _ref in self._ledger_entries(data):
             running += debit - credit
             rows.append({
                 "date": dt, "details": details,

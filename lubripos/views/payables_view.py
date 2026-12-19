@@ -24,7 +24,7 @@ from ..app_context import AppContext
 from ..reports.report_exporter import to_pdf
 from ..core.session import current_session
 from ..controllers.payable_controller import PayableController
-from ..ui.widgets import DataTable
+from ..ui.widgets import DataTable, resize_within_screen
 
 _METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
 # label, key, right-aligned?
@@ -318,7 +318,12 @@ class LedgerDialog(QDialog):
         except Exception:
             name = ""
         self.setWindowTitle(f"Ledger — {name}")
-        self.resize(900, 600)
+        # a normal OS window: minimise / maximise / resize
+        self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
+                            | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(720, 480)
+        resize_within_screen(self, 1100, 720)
         root = QVBoxLayout(self)
 
         # --- date filter bar ---
