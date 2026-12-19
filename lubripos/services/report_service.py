@@ -7,18 +7,37 @@ Money values are INTEGER minor units; the exporter/preview format them.
 from __future__ import annotations
 
 import calendar
+import json
 from datetime import date
 from typing import Any
 
 from ..core.exceptions import NotFoundError
 from ..core.money import format_money
+from ..core.logging_config import get_logger
 from ..core.packs import split_packs
 from ..database.connection import Database
 from .cash_service import CashService
 
+log = get_logger(__name__)
+
 
 def _col(key, label, align="left", money=False):
     return {"key": key, "label": label, "align": align, "money": money}
+
+
+def _audit_stock_delta(action: str, details: str | None) -> tuple[int, str]:
+    """(stock change, note) recorded by an audit row, or (0, '') if the row
+    didn't change stock / predates stock values being logged."""
+    try:
+        d = json.loads(details or "{}")
+    except (TypeError, ValueError):
+        log.warning("Unreadable audit details while reading stock changes")
+        return 0, ""
+    if action == "ADJUST_STOCK":
+        return int(d.get("delta") or 0), (d.get("reason") or "Stock adjustment")
+    if "stock_from" in d and "stock_to" in d:
+        return int(d["stock_to"]) - int(d["stock_from"]), "Stock edited"
+    return 0, ""
 
 
 class ReportService:
@@ -609,11 +628,16 @@ class ReportService:
         }
 
     # ---- 4. Stock Report (filterable by brand / product) -----------
-    def stock(self, brand_id: int | None = None,
-              product_id: int | None = None) -> dict[str, Any]:
+    def stock(self, brand_id: int | None = None, product_id: int | None = None,
+              date_from: str | None = None,
+              date_to: str | None = None) -> dict[str, Any]:
+        """Stock per active product. With no dates it is a snapshot of today's
+        stock. With a date range it adds Opening / In / Out / Closing columns:
+        opening = stock at the start of `date_from`, closing = stock at the end
+        of `date_to`, and the carton/loose/value columns follow the closing stock.
+        Values always use TODAY's cost and sale prices."""
         # Build the WHERE incrementally so the optional brand/product filters are
-        # applied only when supplied. Always starts from active products; the same
-        # clause list + params is reused for both the rows and the summary query.
+        # applied only when supplied. Always starts from active products.
         clauses, params = ["p.is_active=1"], []
         if brand_id:
             clauses.append("p.brand_id = ?")
@@ -631,47 +655,123 @@ class ReportService:
             title = f"{bname} Stock Report" if bname else "Stock Report"
         else:
             title = "Total Stock Report"
+        # sort_order is numbered PER BRAND, so group by brand first (same order
+        # as the Products screen); '#' is then a plain running row number.
         rows = self.db.query(
-            f"""SELECT p.sort_order, p.name, b.name AS brand, c.name AS category, p.stock_qty,
-                  p.units_per_carton,
-                  p.purchase_price_minor, p.sale_price_minor,
-                  (p.stock_qty*p.purchase_price_minor) AS value,
-                  (p.stock_qty*p.sale_price_minor)     AS sale_value
+            f"""SELECT p.id, p.name, b.name AS brand, c.name AS category, p.stock_qty,
+                  p.units_per_carton, p.purchase_price_minor, p.sale_price_minor
                FROM products p
                LEFT JOIN brands b ON b.id=p.brand_id
                LEFT JOIN categories c ON c.id=p.category_id
-               {where} ORDER BY p.sort_order, p.id""", tuple(params))
+               {where}
+               ORDER BY COALESCE(b.name,'~') COLLATE NOCASE, p.sort_order, p.id""",
+            tuple(params))
         data = [dict(r) for r in rows]
-        # split each piece count into cartons + loose pieces for a familiar view
-        for r in data:
-            cartons, loose = split_packs(r["stock_qty"], r.get("units_per_carton"))
-            r["cartons"], r["loose"] = cartons, loose
-        agg = self.db.query_one(
-            f"SELECT COUNT(*) n, "
-            f"COALESCE(SUM(p.stock_qty*p.purchase_price_minor),0) val, "
-            f"COALESCE(SUM(p.stock_qty*p.sale_price_minor),0) sale_val "
-            f"FROM products p {where}", tuple(params))
+
+        ranged = bool(date_from and date_to)
+        flows = (self._stock_flows(date_from, date_to + " 23:59:59")
+                 if ranged else {})
+        for n, r in enumerate(data, start=1):
+            r["row_no"] = n
+            if ranged:
+                f = flows.get(r["id"], (0, 0, 0))
+                closing = r["stock_qty"] - f[2]          # undo what happened after
+                r["opening"] = closing - f[0] + f[1]
+                r["qty_in"], r["qty_out"], r["closing"] = f[0], f[1], closing
+            qty = r["closing"] if ranged else r["stock_qty"]
+            r["value"] = qty * r["purchase_price_minor"]
+            r["sale_value"] = qty * r["sale_price_minor"]
+            # split each piece count into cartons + loose pieces for a familiar view
+            r["cartons"], r["loose"] = split_packs(qty, r.get("units_per_carton"))
+
+        head = [_col("row_no", "#", "right"),
+                _col("name", "Product"), _col("brand", "Brand"),
+                _col("category", "Category"),
+                _col("units_per_carton", "Pcs/CTR", "right")]
+        if ranged:
+            head += [_col("opening", "Opening", "right"),
+                     _col("qty_in", "In", "right"), _col("qty_out", "Out", "right"),
+                     _col("closing", "Closing", "right")]
+        head += [_col("cartons", "Cartons", "right"), _col("loose", "Loose", "right")]
+        if not ranged:
+            head.append(_col("stock_qty", "Total Pcs", "right"))
+        head += [_col("purchase_price_minor", "Unit Cost", "right", True),
+                 _col("value", "Value (cost)", "right", True),
+                 _col("sale_price_minor", "Sale Price", "right", True),
+                 _col("sale_value", "Value (sale)", "right", True)]
+
+        val = sum(r["value"] for r in data)
+        sale_val = sum(r["sale_value"] for r in data)
+        negative = sum(1 for r in data if (r["closing"] if ranged else r["stock_qty"]) < 0)
+        summary = [{"label": "Active products", "value": len(data), "money": False}]
+        if ranged:
+            summary += [
+                {"label": "Opening (pcs)", "value": sum(r["opening"] for r in data),
+                 "money": False},
+                {"label": "In (pcs)", "value": sum(r["qty_in"] for r in data),
+                 "money": False},
+                {"label": "Out (pcs)", "value": sum(r["qty_out"] for r in data),
+                 "money": False},
+                {"label": "Closing (pcs)", "value": sum(r["closing"] for r in data),
+                 "money": False}]
+        summary += [
+            {"label": "Total stock value (at cost)", "value": val, "money": True},
+            {"label": "Total stock value (at sale)", "value": sale_val, "money": True}]
+        if negative:
+            summary.append({"label": "Products with negative stock", "value": negative,
+                            "money": False})
         return {
-            "key": "stock", "title": title, "subtitle": date.today().isoformat(),
-            "columns": [
-                _col("sort_order", "#", "right"),
-                _col("name", "Product"), _col("brand", "Brand"), _col("category", "Category"),
-                _col("units_per_carton", "Pcs/CTR", "right"),
-                _col("cartons", "Cartons", "right"),
-                _col("loose", "Loose", "right"),
-                _col("stock_qty", "Total Pcs", "right"),
-                _col("purchase_price_minor", "Unit Cost", "right", True),
-                _col("value", "Value (cost)", "right", True),
-                _col("sale_price_minor", "Sale Price", "right", True),
-                _col("sale_value", "Value (sale)", "right", True),
-            ],
-            "rows": data,
-            "summary": [
-                {"label": "Active products", "value": agg["n"], "money": False},
-                {"label": "Total stock value (at cost)", "value": agg["val"], "money": True},
-                {"label": "Total stock value (at sale)", "value": agg["sale_val"], "money": True},
-            ],
+            "key": "stock", "title": title,
+            "subtitle": (f"{date_from} to {date_to}" if ranged
+                         else date.today().isoformat()),
+            "columns": head, "rows": data, "summary": summary,
         }
+
+    def _stock_flows(self, lo: str,
+                     hi: str) -> dict[int, tuple[int, int, int]]:
+        """Per product: (pieces in during [lo, hi], pieces out during [lo, hi],
+        net change AFTER hi up to now). Sources: purchases, purchase returns,
+        completed sales, sale returns, and manual stock changes in the audit log
+        — the same movements the Product History ledger shows."""
+        acc: dict[int, list[int]] = {}
+
+        def add(pid, ts, delta):
+            if pid is None or not delta:
+                return
+            a = acc.setdefault(pid, [0, 0, 0])
+            if ts > hi:
+                a[2] += delta
+            elif delta > 0:
+                a[0] += delta
+            else:
+                a[1] -= delta
+
+        for r in self.db.query(
+                """SELECT pi.product_id pid, p.purchase_date ts, pi.qty q
+                     FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
+                    WHERE p.purchase_date >= ?
+                   UNION ALL
+                   SELECT pri.product_id, pr.return_date, -pri.qty
+                     FROM purchase_return_items pri
+                     JOIN purchase_returns pr ON pr.id = pri.return_id
+                    WHERE pr.return_date >= ?
+                   UNION ALL
+                   SELECT si.product_id, s.sale_date, -si.qty
+                     FROM sale_items si JOIN sales s ON s.id = si.sale_id
+                    WHERE s.status = 'completed' AND s.sale_date >= ?
+                   UNION ALL
+                   SELECT sri.product_id, sr.return_date, sri.qty
+                     FROM sale_return_items sri
+                     JOIN sale_returns sr ON sr.id = sri.return_id
+                    WHERE sr.return_date >= ?""", (lo, lo, lo, lo)):
+            add(r["pid"], r["ts"] or "", r["q"])
+        for r in self.db.query(
+                """SELECT entity_id pid, created_at ts, action, details FROM audit_logs
+                   WHERE entity_type = 'product' AND action IN ('ADJUST_STOCK','UPDATE')
+                     AND created_at >= ?""", (lo,)):
+            delta, _ = _audit_stock_delta(r["action"], r["details"])
+            add(r["pid"], r["ts"] or "", delta)
+        return {k: (v[0], v[1], v[2]) for k, v in acc.items()}
 
     # ---- 5. Low Stock Report ---------------------------------------
     def low_stock(self) -> dict[str, Any]:
@@ -695,50 +795,129 @@ class ReportService:
             "summary": [{"label": "Products at/below minimum", "value": len(data), "money": False}],
         }
 
-    # ---- Product History (one product: purchases, sales, returns) ---
+    # ---- Product History (one product, one combined stock ledger) ---
+    # order of same-timestamp rows: stock coming in before stock going out
+    _PH_ORDER = {"Purchase": 0, "Sale return": 1, "Adjustment": 2,
+                 "Sale": 3, "Purchase return": 4}
+
+    def _product_movements(self, product_id: int, lo: str,
+                           hi: str | None) -> list[dict[str, Any]]:
+        """Every stock movement of ONE product from `lo` (inclusive) to `hi`
+        (inclusive, None = up to now), oldest first. Each row carries `ts`,
+        `type`, `ref`, `party`, `qty_in`/`qty_out` (pieces, None when not that
+        direction), `rate`, `disc` and `amount` (minor units)."""
+        top = hi or "9999-12-31 23:59:59"
+        moves: list[dict[str, Any]] = []
+
+        for r in self.db.query(
+                """SELECT p.purchase_date AS ts, p.id AS pid, p.supplier_invoice_no AS ref,
+                      COALESCE(s.name,'') AS party, pi.qty AS qty,
+                      pi.unit_cost_minor AS rate, pi.discount_minor AS disc,
+                      pi.line_total_minor AS amount
+                   FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
+                   LEFT JOIN suppliers s ON s.id = p.supplier_id
+                   WHERE pi.product_id = ? AND p.purchase_date BETWEEN ? AND ?""",
+                (product_id, lo, top)):
+            moves.append({"ts": r["ts"], "type": "Purchase",
+                          "ref": r["ref"] or f"PUR-{r['pid']}", "party": r["party"],
+                          "qty_in": r["qty"], "qty_out": None, "rate": r["rate"],
+                          "disc": r["disc"], "amount": r["amount"]})
+
+        for r in self.db.query(
+                """SELECT pr.return_date AS ts, pr.id AS rid, COALESCE(s.name,'') AS party,
+                      pri.qty AS qty, pri.unit_cost_minor AS rate,
+                      pri.line_total_minor AS amount
+                   FROM purchase_return_items pri
+                   JOIN purchase_returns pr ON pr.id = pri.return_id
+                   LEFT JOIN suppliers s ON s.id = pr.supplier_id
+                   WHERE pri.product_id = ? AND pr.return_date BETWEEN ? AND ?""",
+                (product_id, lo, top)):
+            moves.append({"ts": r["ts"], "type": "Purchase return",
+                          "ref": f"PRET-{r['rid']}", "party": r["party"],
+                          "qty_in": None, "qty_out": r["qty"], "rate": r["rate"],
+                          "disc": 0, "amount": r["amount"]})
+
+        for r in self.db.query(
+                """SELECT s.sale_date AS ts, s.invoice_no AS ref,
+                      COALESCE(s.customer_name,'') AS party, si.qty AS qty,
+                      si.unit_price_minor AS rate, si.discount_minor AS disc,
+                      si.line_total_minor AS amount
+                   FROM sale_items si JOIN sales s ON s.id = si.sale_id
+                   WHERE si.product_id = ? AND s.status = 'completed'
+                     AND s.sale_date BETWEEN ? AND ?""",
+                (product_id, lo, top)):
+            moves.append({"ts": r["ts"], "type": "Sale", "ref": r["ref"],
+                          "party": r["party"], "qty_in": None, "qty_out": r["qty"],
+                          "rate": r["rate"], "disc": r["disc"], "amount": r["amount"]})
+
+        for r in self.db.query(
+                """SELECT sr.return_date AS ts, sr.id AS rid, s.invoice_no AS inv,
+                      COALESCE(s.customer_name,'') AS party, sri.qty AS qty,
+                      sri.unit_price_minor AS rate, sri.line_total_minor AS amount
+                   FROM sale_return_items sri
+                   JOIN sale_returns sr ON sr.id = sri.return_id
+                   LEFT JOIN sales s ON s.id = sr.sale_id
+                   WHERE sri.product_id = ? AND sr.return_date BETWEEN ? AND ?""",
+                (product_id, lo, top)):
+            ref = f"RET-{r['rid']}" + (f" ({r['inv']})" if r["inv"] else "")
+            moves.append({"ts": r["ts"], "type": "Sale return", "ref": ref,
+                          "party": r["party"], "qty_in": r["qty"], "qty_out": None,
+                          "rate": r["rate"], "disc": 0, "amount": r["amount"]})
+
+        # manual stock changes live only in the audit log: stock-take
+        # adjustments (ADJUST_STOCK) and stock edited on the product form (UPDATE
+        # rows that carry stock_from/stock_to; older edits didn't record it)
+        for r in self.db.query(
+                """SELECT created_at AS ts, action, details FROM audit_logs
+                   WHERE entity_type = 'product' AND entity_id = ?
+                     AND action IN ('ADJUST_STOCK','UPDATE')
+                     AND created_at BETWEEN ? AND ?""",
+                (product_id, lo, top)):
+            delta, note = _audit_stock_delta(r["action"], r["details"])
+            if not delta:
+                continue
+            moves.append({"ts": r["ts"], "type": "Adjustment", "ref": "",
+                          "party": note, "qty_in": delta if delta > 0 else None,
+                          "qty_out": -delta if delta < 0 else None,
+                          "rate": None, "disc": None, "amount": None})
+
+        moves.sort(key=lambda m: ((m["ts"] or ""), self._PH_ORDER[m["type"]]))
+        return moves
+
     def product_history(self, product_id: int, date_from: str,
                         date_to: str) -> dict[str, Any]:
-        """Everything that happened to ONE product in a date range: its
-        purchases, sales and returns, each itemised, plus a movement summary."""
+        """Everything that happened to ONE product in a date range as a single
+        chronological stock ledger: purchases, purchase returns, sales, sale
+        returns and manual adjustments, with a running stock balance that starts
+        from the opening stock and closes on the stock as of `date_to`."""
         lo, hi = date_from, date_to + " 23:59:59"
         prod = self.db.query_one(
-            "SELECT name, stock_qty, units_per_carton FROM products WHERE id = ?",
-            (product_id,))
+            "SELECT name, stock_qty FROM products WHERE id = ?", (product_id,))
         if prod is None:
             raise NotFoundError(f"Product {product_id} not found")
         name = prod["name"]
 
-        purchases = [dict(r) for r in self.db.query(
-            """SELECT substr(p.purchase_date,1,10) AS date,
-                  COALESCE(s.name,'—') AS supplier, pi.qty AS qty,
-                  pi.unit_cost_minor AS cost, pi.discount_minor AS disc,
-                  pi.line_total_minor AS amount
-               FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
-               LEFT JOIN suppliers s ON s.id = p.supplier_id
-               WHERE pi.product_id = ? AND p.purchase_date BETWEEN ? AND ?
-               ORDER BY p.purchase_date, p.id""", (product_id, lo, hi))]
-        sales = [dict(r) for r in self.db.query(
-            """SELECT substr(s.sale_date,1,10) AS date, s.invoice_no AS invoice,
-                  COALESCE(s.customer_name,'') AS customer, si.qty AS qty,
-                  si.unit_price_minor AS price, si.discount_minor AS disc,
-                  si.line_total_minor AS amount
-               FROM sale_items si JOIN sales s ON s.id = si.sale_id
-               WHERE si.product_id = ? AND s.status='completed'
-                 AND s.sale_date BETWEEN ? AND ?
-               ORDER BY s.sale_date, s.id""", (product_id, lo, hi))]
-        returns = [dict(r) for r in self.db.query(
-            """SELECT substr(sr.return_date,1,10) AS date, sri.qty AS qty,
-                  sri.line_total_minor AS amount
-               FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id
-               WHERE sri.product_id = ? AND sr.return_date BETWEEN ? AND ?
-               ORDER BY sr.return_date, sr.id""", (product_id, lo, hi))]
+        # Work BACKWARDS from today's stock so the ledger always closes on the
+        # real figure: opening = current stock - every movement since date_from.
+        since = self._product_movements(product_id, lo, None)
+        net_since = sum((m["qty_in"] or 0) - (m["qty_out"] or 0) for m in since)
+        opening = prod["stock_qty"] - net_since
+        moves = [m for m in since if (m["ts"] or "") <= hi]
 
-        bought_qty = sum(r["qty"] for r in purchases)
-        bought_val = sum(r["amount"] for r in purchases)
-        sold_qty = sum(r["qty"] for r in sales)
-        sold_val = sum(r["amount"] for r in sales)
-        ret_qty = sum(r["qty"] for r in returns)
-        ret_val = sum(r["amount"] for r in returns)
+        rows: list[dict[str, Any]] = [{
+            "date": date_from, "type": "Opening stock", "ref": "", "party": "",
+            "qty_in": None, "qty_out": None, "rate": None, "disc": None,
+            "amount": None, "balance": opening}]
+        bal = opening
+        tot = {t: [0, 0] for t in self._PH_ORDER}   # type -> [qty, value]
+        for m in moves:
+            bal += (m["qty_in"] or 0) - (m["qty_out"] or 0)
+            q = m["qty_in"] if m["qty_in"] is not None else -(m["qty_out"] or 0)
+            tot[m["type"]][0] += q
+            tot[m["type"]][1] += m["amount"] or 0
+            rows.append({**{k: v for k, v in m.items() if k != "ts"},
+                         "date": (m["ts"] or "")[:10], "balance": bal})
+
         # gross profit on the sales in range (line total - snapshot cost), net of
         # the margin on anything returned
         sale_margin = self.db.query_one(
@@ -751,50 +930,32 @@ class ReportService:
                FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id
                WHERE sri.product_id = ? AND sr.return_date BETWEEN ? AND ?""",
             (product_id, lo, hi))["m"]
-        net_change = bought_qty - sold_qty + ret_qty
+        total_in = sum(m["qty_in"] or 0 for m in moves)
+        total_out = sum(m["qty_out"] or 0 for m in moves)
 
         return {
             "key": "product_history",
             "title": f"Product History — {name}",
-            "subtitle": f"{date_from} to {date_to}", "layout": "sections",
-            "columns": [_col("date", "Date"), _col("invoice", "Invoice"),
-                        _col("qty", "Qty", "right"),
-                        _col("amount", "Amount", "right", True)],
-            "rows": sales,
-            "sections": [
-                {"name": "Purchases",
-                 "columns": [_col("date", "Date"), _col("supplier", "Supplier"),
-                             _col("qty", "Qty", "right"),
-                             _col("cost", "Unit cost", "right", True),
-                             _col("disc", "Disc", "right", True),
-                             _col("amount", "Line total", "right", True)],
-                 "rows": purchases,
-                 "total_label": "Total purchased", "total": bought_val},
-                {"name": "Sales",
-                 "columns": [_col("date", "Date"), _col("invoice", "Invoice"),
-                             _col("customer", "Customer"), _col("qty", "Qty", "right"),
-                             _col("price", "Unit price", "right", True),
-                             _col("disc", "Disc", "right", True),
-                             _col("amount", "Line total", "right", True)],
-                 "rows": sales,
-                 "total_label": "Total sold", "total": sold_val},
-                {"name": "Returns",
-                 "columns": [_col("date", "Date"), _col("qty", "Qty", "right"),
-                             _col("amount", "Refund", "right", True)],
-                 "rows": returns,
-                 "total_label": "Total refunded", "total": ret_val},
+            "subtitle": f"{date_from} to {date_to}",
+            "columns": [
+                _col("date", "Date"), _col("type", "Type"), _col("ref", "Ref / Invoice"),
+                _col("party", "Party / Note"),
+                _col("qty_in", "Qty In", "right"), _col("qty_out", "Qty Out", "right"),
+                _col("rate", "Rate", "right", True), _col("disc", "Disc", "right", True),
+                _col("amount", "Amount", "right", True),
+                _col("balance", "Stock", "right"),
             ],
+            "rows": rows,
             "summary": [
-                {"label": "Purchased (qty)", "value": bought_qty, "money": False},
-                {"label": "Purchased (value)", "value": bought_val, "money": True},
-                {"label": "Sold (qty)", "value": sold_qty, "money": False},
-                {"label": "Sold (revenue)", "value": sold_val, "money": True},
-                {"label": "Returned (qty)", "value": ret_qty, "money": False},
-                {"label": "Returned (refunds)", "value": ret_val, "money": True},
+                {"label": "Opening stock", "value": opening, "money": False},
+                {"label": "Total in (qty)", "value": total_in, "money": False},
+                {"label": "Total out (qty)", "value": total_out, "money": False},
+                {"label": "Closing stock", "value": bal, "money": False},
+                {"label": "Purchased (value)", "value": tot["Purchase"][1], "money": True},
+                {"label": "Sold (revenue)", "value": tot["Sale"][1], "money": True},
+                {"label": "Refunded", "value": tot["Sale return"][1], "money": True},
                 {"label": "Gross profit on sales", "value": sale_margin - ret_margin,
                  "money": True},
-                {"label": "Net stock change in range", "value": net_change,
-                 "money": False},
                 {"label": "Current stock (now)", "value": prod["stock_qty"],
                  "money": False},
             ],

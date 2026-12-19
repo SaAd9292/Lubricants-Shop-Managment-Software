@@ -16,11 +16,13 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
     QInputDialog,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout,
+    QWidget,
 )
 
 from ..controllers.product_controller import ProductController
@@ -60,7 +62,25 @@ class ProductEditDialog(QDialog):
     # -- UI -----------------------------------------------------------
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 22, 22, 22)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # The form has many rows and this dialog is used on small / touchscreen
+        # displays, so the fields live inside a scroll area. The action buttons
+        # are pinned below it (outside the scroll area) so Save / Cancel stay
+        # visible no matter how far the form is scrolled.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        scroll.setWidget(content)
+
+        body = QVBoxLayout(content)
+        body.setContentsMargins(22, 22, 22, 22)
+
         form = QFormLayout()
         form.setSpacing(10)
 
@@ -165,16 +185,20 @@ class ProductEditDialog(QDialog):
         form.addRow("Opening stock", stock_box)
         form.addRow("", self.stock_hint)
         form.addRow("Min stock level", self.min_stock)
-        root.addLayout(form)
+        body.addLayout(form)
         self._update_stock()
 
         self.bc_warn = QLabel("")
         self.bc_warn.setStyleSheet("color: #b00020;")
         self.bc_warn.setVisible(False)
-        root.addWidget(self.bc_warn)
+        body.addWidget(self.bc_warn)
+        body.addStretch(1)
 
-        # actions
+        root.addWidget(scroll, 1)
+
+        # actions — pinned below the scroll area, always visible
         actions = QHBoxLayout()
+        actions.setContentsMargins(22, 12, 22, 22)
         cancel = QPushButton("Cancel")
         cancel.setObjectName("Secondary")
         cancel.clicked.connect(self._close)
@@ -189,6 +213,13 @@ class ProductEditDialog(QDialog):
         save.clicked.connect(lambda: self._save())
         actions.addWidget(save)
         root.addLayout(actions)
+
+        # Cap the dialog to the available screen height so a form taller than
+        # the screen scrolls inside the dialog instead of the dialog (and its
+        # buttons) extending past the screen edges.
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            self.setMaximumHeight(int(screen.availableGeometry().height() * 0.92))
 
     def _combo_with_add(self, combo: QComboBox, on_add) -> QWidget:
         w = QWidget()

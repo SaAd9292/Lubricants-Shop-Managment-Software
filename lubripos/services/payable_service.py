@@ -174,7 +174,66 @@ class PayableService:
                 "returned": returned, "opening": opening,
                 "opening_balance": brought_forward,
                 "closing_balance": brought_forward + purchased - paid - returned,
-                "balance": balance}
+                "balance": balance,
+                "entries": self._ledger_entries(supplier_id, date_from, date_to,
+                                                brought_forward)}
+
+    def _ledger_entries(self, supplier_id: int, date_from: str | None,
+                        date_to: str | None, opening: int) -> list[dict[str, Any]]:
+        """The supplier ledger as ONE chronological statement (oldest first):
+        an 'Opening balance' row, then every purchase, payment and return in the
+        period with a running balance owed. `purchased` raises what we owe;
+        `paid` (paid at purchase, later payments, returns/debit notes) lowers it.
+        Each row keeps `kind` + `id` so the screen can open the source record."""
+        def _range(col):
+            conds, params = ["supplier_id = ?"], [supplier_id]
+            if date_from:
+                conds.append(f"substr({col},1,10) >= ?"); params.append(date_from[:10])
+            if date_to:
+                conds.append(f"substr({col},1,10) <= ?"); params.append(date_to[:10])
+            return " AND ".join(conds), params
+
+        moves: list[tuple[str, int, dict[str, Any]]] = []
+        w, p = _range("purchase_date")
+        for r in self.db.query(
+                f"""SELECT id, purchase_date AS ts, COALESCE(supplier_invoice_no,'') AS inv,
+                      total_minor AS total, amount_paid_minor AS paid_at,
+                      COALESCE(notes,'') AS notes
+                   FROM purchases WHERE {w}""", tuple(p)):
+            details = "Purchase" + (f" — Inv {r['inv']}" if r["inv"] else f" #{r['id']}")
+            if r["paid_at"]:
+                details += " (part paid at purchase)" if r["paid_at"] < r["total"] \
+                    else " (paid at purchase)"
+            moves.append((r["ts"] or "", 0, {
+                "kind": "purchase", "id": r["id"], "details": details,
+                "notes": r["notes"], "purchased": r["total"],
+                "paid": r["paid_at"] or None}))
+        w, p = _range("payment_date")
+        for r in self.db.query(
+                f"""SELECT id, payment_date AS ts, amount_minor AS amount,
+                      COALESCE(method,'Cash') AS method, COALESCE(notes,'') AS notes
+                   FROM supplier_payments WHERE {w}""", tuple(p)):
+            moves.append((r["ts"] or "", 1, {
+                "kind": "payment", "id": r["id"], "details": f"Payment ({r['method']})",
+                "notes": r["notes"], "purchased": None, "paid": r["amount"]}))
+        w, p = _range("return_date")
+        for r in self.db.query(
+                f"""SELECT id, return_date AS ts, total_minor AS amount,
+                      COALESCE(notes,'') AS notes
+                   FROM purchase_returns WHERE {w}""", tuple(p)):
+            moves.append((r["ts"] or "", 2, {
+                "kind": "return", "id": r["id"], "details": "Return (debit note)",
+                "notes": r["notes"], "purchased": None, "paid": r["amount"]}))
+        moves.sort(key=lambda m: (m[0], m[1], m[2]["id"]))
+
+        rows = [{"kind": "opening", "id": None,
+                 "date": (date_from or "")[:10], "details": "Opening balance",
+                 "notes": "", "purchased": None, "paid": None, "balance": opening}]
+        bal = opening
+        for ts, _, e in moves:
+            bal += (e["purchased"] or 0) - (e["paid"] or 0)
+            rows.append({**e, "date": ts[:10], "balance": bal})
+        return rows
 
     def list_payments(self, *, date_from: str | None = None,
                       date_to: str | None = None) -> dict[str, Any]:

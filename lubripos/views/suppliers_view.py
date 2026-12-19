@@ -92,7 +92,8 @@ class SuppliersView(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.horizontalHeader().sectionClicked.connect(self._on_sort)
-        self.table.doubleClicked.connect(lambda: self._edit_selected())
+        # double-click opens the ledger; the Edit button opens the edit dialog
+        self.table.doubleClicked.connect(lambda: self._open_ledger())
         root.addWidget(self.table, 1)
 
         footer = QHBoxLayout()

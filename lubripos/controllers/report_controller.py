@@ -50,7 +50,8 @@ class ReportController:
         if key == "profit":
             return rs.profit(date_from, date_to)
         if key == "stock":
-            return rs.stock(brand_id=brand_id, product_id=product_id)
+            return rs.stock(brand_id=brand_id, product_id=product_id,
+                            date_from=date_from, date_to=date_to)
         if key == "low_stock":
             return rs.low_stock()
         if key == "purchases":

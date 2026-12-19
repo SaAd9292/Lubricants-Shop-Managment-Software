@@ -1,5 +1,5 @@
 """Supplier Payables page: how much the shop owes each supplier, with a
-"Record payment" action and a per-supplier ledger (purchases + payments).
+"Record payment" action and a per-supplier ledger (one combined statement).
 
 Reads are visible to anyone who can open the screen; recording a payment is
 admin-only and enforced by the controller (the button is also hidden for
@@ -178,7 +178,8 @@ class PayablesView(QWidget):
         last_method = _METHODS[0]
         while True:
             dlg = RecordPaymentDialog(self, name, bal / mu,
-                                      init_date=last_date, init_method=last_method)
+                                      init_date=last_date, init_method=last_method,
+                                      balance_text=self.controller.fmt(bal))
             if dlg.exec() != QDialog.Accepted:
                 return
             data = dlg.values()
@@ -204,7 +205,8 @@ class PayablesView(QWidget):
 
 class RecordPaymentDialog(QDialog):
     def __init__(self, parent, supplier_name: str, balance_dec: float,
-                 init_date: QDate | None = None, init_method: str | None = None) -> None:
+                 init_date: QDate | None = None, init_method: str | None = None,
+                 balance_text: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Record payment — {supplier_name}")
         self.setMinimumWidth(360)
@@ -214,8 +216,17 @@ class RecordPaymentDialog(QDialog):
         self.amount.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.amount.setDecimals(2)
         self.amount.setMaximum(1_000_000_000)
-        self.amount.setValue(max(0.0, round(balance_dec, 2)))
+        # Start EMPTY so the full balance isn't accidentally recorded. A spin box
+        # can't be truly blank, so at its minimum (0) it shows nothing via the
+        # special value text; the save guard already rejects a zero amount.
+        self.amount.setMinimum(0.0)
+        self.amount.setSpecialValueText(" ")
+        self.amount.setValue(0.0)
         form.addRow("Amount", self.amount)
+        if balance_text:
+            due = QLabel(f"Balance owed: {balance_text}")
+            due.setStyleSheet("color:#555;")
+            form.addRow("", due)
 
         self.method = QComboBox()
         self.method.addItems(_METHODS)
@@ -291,6 +302,11 @@ class RecordPaymentDialog(QDialog):
 
 
 class LedgerDialog(QDialog):
+    # label, entry key, money?
+    _LCOLS = [("Date", "date", False), ("Details", "details", False),
+              ("Notes", "notes", False), ("Purchased", "purchased", True),
+              ("Paid / Returned", "paid", True), ("Balance owed", "balance", True)]
+
     def __init__(self, parent, controller: PayableController, supplier_id: int) -> None:
         super().__init__(parent)
         self.controller = controller
@@ -301,7 +317,7 @@ class LedgerDialog(QDialog):
         except Exception:
             name = ""
         self.setWindowTitle(f"Ledger — {name}")
-        self.resize(720, 560)
+        self.resize(900, 600)
         root = QVBoxLayout(self)
 
         # --- date filter bar ---
@@ -333,43 +349,21 @@ class LedgerDialog(QDialog):
         self.summary.setObjectName("PageTitle")
         root.addWidget(self.summary)
 
-        root.addWidget(QLabel("Purchases"))
-        self.ptbl = DataTable(0, 5)
-        self.ptbl.placeholder = "No purchases in this period."
-        self.ptbl.setHorizontalHeaderLabels(
-            ["Date", "Invoice", "Total", "Paid at purchase", "On credit"])
-        self.ptbl.verticalHeader().setVisible(False)
-        self.ptbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.ptbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.ptbl.doubleClicked.connect(self._open_purchase)
-        root.addWidget(self.ptbl, 1)
-
-        root.addWidget(QLabel("Payments"))
-        self.mtbl = DataTable(0, 4)
-        self.mtbl.placeholder = "No payments in this period."
-        self.mtbl.setHorizontalHeaderLabels(["Date", "Amount", "Method", "Notes"])
-        self.mtbl.verticalHeader().setVisible(False)
-        self.mtbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.mtbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.mtbl.doubleClicked.connect(self._open_payment)
-        root.addWidget(self.mtbl, 1)
-
-        self.rlbl = QLabel("Returns to supplier (debit notes)")
-        root.addWidget(self.rlbl)
-        self.rtbl = DataTable(0, 3)
-        self.rtbl.placeholder = "No returns in this period."
-        self.rtbl.setHorizontalHeaderLabels(["Date", "Amount", "Note"])
-        self.rtbl.verticalHeader().setVisible(False)
-        self.rtbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.rtbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.rtbl.doubleClicked.connect(self._open_return)
-        root.addWidget(self.rtbl, 1)
+        # one combined statement, oldest first, with a running balance owed
+        self.tbl = DataTable(0, len(self._LCOLS))
+        self.tbl.placeholder = "No transactions in this period."
+        self.tbl.setHorizontalHeaderLabels([c[0] for c in self._LCOLS])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tbl.setToolTip("Double-click a purchase, payment or return to open it")
+        self.tbl.doubleClicked.connect(self._open_entry)
+        root.addWidget(self.tbl, 1)
 
         foot = QHBoxLayout()
         self.print_btn = QPushButton("Print / PDF")
         self.print_btn.setObjectName("Secondary")
-        self.print_btn.setToolTip("Print this supplier ledger (purchases, payments "
-                                  "and returns) as a PDF")
+        self.print_btn.setToolTip("Print this supplier ledger as a PDF")
         self.print_btn.clicked.connect(self._print)
         foot.addWidget(self.print_btn)
         foot.addStretch(1)
@@ -383,21 +377,16 @@ class LedgerDialog(QDialog):
         self._reload()
 
     def _report(self) -> dict:
-        """Build the printable supplier-ledger report from the current (filtered)
-        data: a purchases section, a payments section and a returns section, plus
-        a summary — the shape the shared PDF exporter already renders."""
+        """Build the printable supplier ledger from the current (filtered) data:
+        the same single chronological statement as the screen, plus a summary."""
         d = self._data or {}
         name = (d.get("supplier") or {}).get("name", "")
         df = None if self.all_cb.isChecked() else self.d_from.date().toString("yyyy-MM-dd")
         dt = None if self.all_cb.isChecked() else self.d_to.date().toString("yyyy-MM-dd")
         scope = "all time" if df is None else f"{df} to {dt}"
-        purch = [{"date": p["date"], "invoice": p["invoice"], "total": p["total"],
-                  "paid_at": p["paid_at"], "credit": p["credit"]}
-                 for p in d.get("purchases", [])]
-        pays = [{"date": p["date"], "amount": p["amount"], "method": p["method"],
-                 "notes": p.get("notes") or ""} for p in d.get("payments", [])]
-        rets = [{"date": r["date"], "amount": r["amount"],
-                 "notes": r.get("notes") or ""} for r in d.get("returns", [])]
+        rows = [{k: e.get(k) for k in ("date", "details", "notes", "purchased",
+                                        "paid", "balance")}
+                for e in d.get("entries", [])]
         summary = [
             {"label": "Opening balance", "value": d.get("opening_balance", 0),
              "money": True},
@@ -413,26 +402,10 @@ class LedgerDialog(QDialog):
                         "money": True})
         return {
             "key": "supplier_ledger", "title": f"Supplier Ledger — {name}",
-            "subtitle": scope, "orientation": "portrait", "layout": "sections",
-            "sections": [
-                {"name": "Purchases",
-                 "columns": [_col("date", "Date"), _col("invoice", "Invoice"),
-                             _col("total", "Total", "right", True),
-                             _col("paid_at", "Paid at purchase", "right", True),
-                             _col("credit", "On credit", "right", True)],
-                 "rows": purch, "total_label": "Total purchased",
-                 "total": d.get("purchased", 0)},
-                {"name": "Payments",
-                 "columns": [_col("date", "Date"), _col("amount", "Amount", "right", True),
-                             _col("method", "Method"), _col("notes", "Notes")],
-                 "rows": pays, "total_label": "Total paid", "total": d.get("paid", 0)},
-                {"name": "Returns to supplier (debit notes)",
-                 "columns": [_col("date", "Date"), _col("amount", "Amount", "right", True),
-                             _col("notes", "Note")],
-                 "rows": rets, "total_label": "Total returned",
-                 "total": d.get("returned", 0)},
-            ],
-            "summary": summary,
+            "subtitle": scope, "orientation": "portrait",
+            "columns": [_col(k, lbl, "right" if money else "left", money)
+                        for lbl, k, money in self._LCOLS],
+            "rows": rows, "summary": summary,
         }
 
     def _print(self) -> None:
@@ -448,15 +421,26 @@ class LedgerDialog(QDialog):
             QMessageBox.warning(self, "Print failed", str(exc))
 
     # --- row drill-down: open the full purchase / payment / return -------
-    def _open_purchase(self, index) -> None:
-        """Double-click a purchase row → open its full detail (items, totals)."""
-        rows = (self._data or {}).get("purchases", [])
+    def _open_entry(self, index) -> None:
+        rows = (self._data or {}).get("entries", [])
         row = index.row()
         if not (0 <= row < len(rows)):
             return
-        pid = rows[row].get("id")
-        if pid is None:
-            return
+        e = rows[row]
+        if e.get("id") is None:
+            return                       # opening-balance row
+        if e["kind"] == "purchase":
+            self._open_purchase(e["id"])
+        elif e["kind"] == "payment":
+            pay = next((p for p in (self._data or {}).get("payments", [])
+                        if p["id"] == e["id"]), None)
+            if pay:
+                self._open_payment(pay)
+        elif e["kind"] == "return":
+            self._open_return(e["id"])
+
+    def _open_purchase(self, pid: int) -> None:
+        """Open a purchase's full detail (items, totals)."""
         # Lazy imports: purchases_view imports from this module, so importing it
         # at module load would create a circular import.
         from ..controllers.purchase_controller import PurchaseController
@@ -468,15 +452,9 @@ class LedgerDialog(QDialog):
             return
         PurchaseDetailDialog(data, self.controller.fmt, self.controller.ctx).exec()
 
-    def _open_payment(self, index) -> None:
-        """Double-click a payment row → show its detail. A supplier payment is a
-        single amount/method/note (no line items), so a summary is the full
-        record."""
-        rows = (self._data or {}).get("payments", [])
-        row = index.row()
-        if not (0 <= row < len(rows)):
-            return
-        p = rows[row]
+    def _open_payment(self, p: dict) -> None:
+        """Show a payment's detail. A supplier payment is a single
+        amount/method/note (no line items), so a summary is the full record."""
         fmt = self.controller.fmt
         QMessageBox.information(
             self, "Payment detail",
@@ -485,15 +463,8 @@ class LedgerDialog(QDialog):
             f"Method: {p.get('method') or '—'}\n"
             f"Notes: {p.get('notes') or '—'}")
 
-    def _open_return(self, index) -> None:
-        """Double-click a return row → open its full detail (items returned)."""
-        rows = (self._data or {}).get("returns", [])
-        row = index.row()
-        if not (0 <= row < len(rows)):
-            return
-        rid = rows[row].get("id")
-        if rid is None:
-            return
+    def _open_return(self, rid: int) -> None:
+        """Open a return's full detail (items returned)."""
         from ..controllers.purchase_controller import PurchaseController
         fmt = self.controller.fmt
         try:
@@ -539,26 +510,14 @@ class LedgerDialog(QDialog):
                  f"Current balance owed: {fmt(data['balance'])}")
         self.summary.setText(summ)
 
-        purchases = data["purchases"]
-        self.ptbl.setRowCount(len(purchases))
-        for r, p in enumerate(purchases):
-            self.ptbl.setItem(r, 0, QTableWidgetItem(p["date"]))
-            self.ptbl.setItem(r, 1, QTableWidgetItem(p["invoice"]))
-            self.ptbl.setItem(r, 2, _money_item(fmt(p["total"])))
-            self.ptbl.setItem(r, 3, _money_item(fmt(p["paid_at"])))
-            self.ptbl.setItem(r, 4, _money_item(fmt(p["credit"])))
-
-        payments = data["payments"]
-        self.mtbl.setRowCount(len(payments))
-        for r, p in enumerate(payments):
-            self.mtbl.setItem(r, 0, QTableWidgetItem(p["date"]))
-            self.mtbl.setItem(r, 1, _money_item(fmt(p["amount"])))
-            self.mtbl.setItem(r, 2, QTableWidgetItem(p["method"]))
-            self.mtbl.setItem(r, 3, QTableWidgetItem(p["notes"]))
-
-        returns = data.get("returns", [])
-        self.rtbl.setRowCount(len(returns))
-        for r, rr in enumerate(returns):
-            self.rtbl.setItem(r, 0, QTableWidgetItem(rr["date"]))
-            self.rtbl.setItem(r, 1, _money_item(fmt(rr["amount"])))
-            self.rtbl.setItem(r, 2, QTableWidgetItem(rr.get("notes", "")))
+        entries = data.get("entries", [])
+        self.tbl.setRowCount(len(entries))
+        for r, e in enumerate(entries):
+            for c, (_, key, money) in enumerate(self._LCOLS):
+                val = e.get(key)
+                if money:
+                    self.tbl.setItem(r, c, _money_item("" if val is None else fmt(val)))
+                else:
+                    self.tbl.setItem(r, c, QTableWidgetItem("" if val is None else str(val)))
+        self.tbl.resizeColumnsToContents()
+        self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)

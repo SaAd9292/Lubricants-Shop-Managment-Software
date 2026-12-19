@@ -26,7 +26,7 @@ REPORTS = [
     ("Daily Sales", "daily_sales", "day"),
     ("Monthly Sales", "monthly_sales", "month"),
     ("Profit", "profit", "range"),
-    ("Stock", "stock", "none"),
+    ("Stock", "stock", "range"),
     ("Low Stock", "low_stock", "none"),
     ("Purchases", "purchases", "range"),
     ("Expenses", "expenses", "range"),
@@ -209,10 +209,11 @@ class ReportsView(QWidget):
         if key == "product_list":
             self.lbl_from.setText("Price as of:")
         if key == "stock":
-            self.hint.setText("Filter by brand and/or product (optional).")
+            self.hint.setText("Opening = stock at the start of From, Closing = stock at "
+                              "the end of To. Brand/product filters are optional.")
         elif key == "product_history":
             self.hint.setText("Pick a product and a date range to see its "
-                              "purchases, sales and returns.")
+                              "stock ledger (purchases, sales, returns, adjustments).")
         elif key == "product_list":
             self.hint.setText("Pick a brand to print just that brand's list, or All brands.")
         else:
@@ -286,8 +287,10 @@ class ReportsView(QWidget):
         for r, row in enumerate(rows):
             for c, col in enumerate(cols):
                 val = row.get(col["key"])
-                text = self.controller.fmt(val) if col.get("money") else (
-                    "" if val is None else str(val))
+                if val is None:
+                    text = ""
+                else:
+                    text = self.controller.fmt(val) if col.get("money") else str(val)
                 item = QTableWidgetItem(text)
                 if col.get("align") == "right":
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
