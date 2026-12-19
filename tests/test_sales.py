@@ -110,6 +110,16 @@ def run(db):
     check(hist["total"] >= 1 and all(r["status"] == "completed" for r in hist["rows"]),
           "history filters by status")
 
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    try:
+        sales.create_sale(items=[{"product_id": p1, "qty": 1}], cashier_id=1,
+                          cashier_name="C", sale_date=_fut)
+        check(False, "future sale date should raise")
+    except ValidationError:
+        check(True, "create_sale rejects a future date")
+
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:

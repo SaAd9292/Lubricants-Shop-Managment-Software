@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..core.money import apply_markup
@@ -54,6 +55,7 @@ class PurchaseService:
         amount_paid_minor = how much is paid to the supplier at purchase time.
         None means paid in full (no payable). A partial payment (< total) needs
         a supplier so the remaining balance can be attributed to someone."""
+        ensure_not_future(purchase_date, label="purchase date")
         norm = self._validate_items(items)
         subtotal = sum(line["line_total_minor"] for line in norm)
         discount_minor = max(0, int(discount_minor or 0))
@@ -241,6 +243,7 @@ class PurchaseService:
             new_date = row["purchase_date"]
         else:
             pd = purchase_date.strip()
+            ensure_not_future(pd, label="purchase date")
             new_date = f"{pd} 12:00:00" if len(pd) == 10 else pd
         new_inv = row["supplier_invoice_no"] if supplier_invoice_no is None \
             else ((supplier_invoice_no or "").strip() or None)
@@ -276,6 +279,7 @@ class PurchaseService:
         A return is refused if it would drive any product's stock below zero (you
         can't send back more than you hold). A supplier is required — the whole
         point is to reduce what is owed to someone."""
+        ensure_not_future(return_date, label="return date")
         if supplier_id is None:
             raise ValidationError("Select a supplier to return goods to.")
         if not self.db.query_one("SELECT id FROM suppliers WHERE id = ?", (supplier_id,)):
@@ -410,6 +414,7 @@ class PurchaseService:
             raise NotFoundError(f"Purchase return {return_id} not found")
         sets, params = [], []
         if return_date is not None:
+            ensure_not_future(return_date, label="return date")
             sets.append("return_date = ?"); params.append(return_date)
         if notes is not None:
             sets.append("notes = ?"); params.append(notes or None)

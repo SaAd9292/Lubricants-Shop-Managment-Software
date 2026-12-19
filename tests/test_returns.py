@@ -140,6 +140,19 @@ def main() -> int:
     after_bank = cash.reconciliation("2026-09-20")["refunds"]
     check(after_bank == after_cash, "a BANK refund does NOT touch the till")
 
+
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    _rsale = ss.create_sale(items=[{"product_id": pid, "qty": 1}], cashier_id=1,
+                            cashier_name="C")
+    _rit = ss.get_sale(_rsale["id"])["items"][0]["id"]
+    try:
+        ss.create_return(_rsale["id"], [{"sale_item_id": _rit, "qty": 1}],
+                         return_date=_fut)
+        check(False, "future return date should raise")
+    except ValidationError:
+        check(True, "create_return rejects a future date")
     ctx.shutdown()
     n = sum(_r)
     print(f"\n==== {n}/{len(_r)} checks passed ====")

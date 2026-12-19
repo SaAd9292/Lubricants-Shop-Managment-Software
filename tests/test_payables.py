@@ -229,6 +229,23 @@ def main() -> int:
     check(len(pay.list_payments(date_from="2026-09-01", date_to="2026-09-30")["rows"]) == 0,
           "reversed payment no longer listed")
 
+    print("\n[payables] a future-dated payment is rejected")
+    from datetime import date, timedelta
+    future = (date.today() + timedelta(days=120)).isoformat()
+    sfd = sup_s.create({"name": "Future Co"})
+    try:
+        pay.record_payment(sfd, 1000, method="Cash", payment_date=future)
+        check(False, "future payment date should raise")
+    except ValidationError:
+        check(True, "record_payment rejects a future date")
+    pdok = pay.record_payment(sfd, 1000, method="Cash", payment_date=date.today().isoformat())
+    check(isinstance(pdok, int), "today's date is accepted")
+    try:
+        pay.update_payment(pdok, payment_date=future)
+        check(False, "editing to a future date should raise")
+    except ValidationError:
+        check(True, "update_payment rejects a future date")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

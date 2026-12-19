@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.logging_config import get_logger
 from ..database.connection import Database
 from .audit_service import AuditService
@@ -56,6 +57,8 @@ class CompanyService:
         fields = {k: v for k, v in updates.items() if k in _COMPANY_FIELDS}
         if not fields:
             return
+        if fields.get("cash_opening_date"):
+            ensure_not_future(fields["cash_opening_date"], label="opening date")
         set_clause = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(
             f"UPDATE company_settings SET {set_clause} WHERE id = 1",

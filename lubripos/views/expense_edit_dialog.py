@@ -39,6 +39,7 @@ class ExpenseEditDialog(QDialog):
         self.date = QDateEdit()
         self.date.setCalendarPopup(True)
         self.date.setDisplayFormat("yyyy-MM-dd")
+        self.date.setMaximumDate(QDate.currentDate())   # no future-dated expenses
         self.date.setDate(QDate.currentDate())
 
         self.category = QComboBox()

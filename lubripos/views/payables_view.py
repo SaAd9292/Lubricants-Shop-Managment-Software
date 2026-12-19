@@ -239,6 +239,7 @@ class RecordPaymentDialog(QDialog):
         self.date = QDateEdit()
         self.date.setCalendarPopup(True)
         self.date.setDisplayFormat("yyyy-MM-dd")
+        self.date.setMaximumDate(QDate.currentDate())   # no future-dated payments
         self.date.setDate(init_date if init_date else QDate.currentDate())
         form.addRow("Date", self.date)
 

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lubripos.app_context import AppContext
 from lubripos.config import Config
+from lubripos.core.exceptions import ValidationError
 from lubripos.core.session import CurrentUser, current_session
 from lubripos.services.product_service import ProductService
 from lubripos.services.cash_service import CashService
@@ -98,6 +99,15 @@ def main() -> int:
     ok, msg, _ = cc.record_count(-5)
     check(not ok, "negative counted cash rejected")
 
+
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    try:
+        cash.record_count(1000, day=_fut)
+        check(False, "future count date should raise")
+    except ValidationError:
+        check(True, "record_count rejects a future date")
     total, passed = len(_r), sum(_r)
     print(f"\n[count] {passed}/{total} checks passed\n")
     ctx.shutdown()

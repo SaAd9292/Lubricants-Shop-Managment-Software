@@ -204,6 +204,21 @@ def main() -> int:
                          date_to="2026-06-30")["opening_balance"] == -5000,
           "advance carried into a later range's opening balance")
 
+    print("\n[customers] future-dated recovery / payout rejected")
+    from datetime import date, timedelta
+    _future = (date.today() + timedelta(days=90)).isoformat()
+    _fc = cs.create({"name": "FutureCust"})
+    try:
+        cs.record_payment(_fc, 1000, method="Cash", payment_date=_future)
+        check(False, "future recovery date should raise")
+    except ValidationError:
+        check(True, "record_payment rejects a future date")
+    try:
+        cs.record_payout(_fc, 1000, method="Cash", payout_date=_future + " 12:00:00")
+        check(False, "future payout date should raise")
+    except ValidationError:
+        check(True, "record_payout rejects a future date")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

@@ -115,6 +115,16 @@ def main() -> int:
     check(cash.balance_as_of(today) == -500_000,
           "cash reflects only the remaining cash→EP move (−5,000)")
 
+
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    try:
+        ts.create_transfer(from_account_id=None, to_account_id=ep,
+                           amount_minor=100, transfer_date=_fut)
+        check(False, "future transfer date should raise")
+    except ValidationError:
+        check(True, "create_transfer rejects a future date")
     ctx.shutdown()
     n = sum(_r)
     print(f"\n==== {n}/{len(_r)} checks passed ====")

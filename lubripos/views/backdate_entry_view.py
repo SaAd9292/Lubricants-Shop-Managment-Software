@@ -18,8 +18,8 @@ from PySide6.QtCore import QDate, QEvent, Qt, QStringListModel
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDoubleSpinBox,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidgetItem,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QScrollArea, QSpinBox, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -28,10 +28,18 @@ from ..core import money
 from ..core.i18n import tr
 from ..core.packs import fmt_packs
 from ..controllers.sale_controller import SaleController
+from ..ui.native_style import native_qss
 from ..ui.toast import show_toast
 from ..ui.widgets import DataTable, enable_tabular_figures, number_rows
 
 CART_COLS = ["Product", "Qty", "Amount", "Line total", ""]
+
+# Layout metrics for the Past-Date Sale block (centred in the window).
+CONTENT_W = 1040      # width of the whole centred block
+LABEL_W = 84          # left label columns
+LEFT_W = 380          # Payment dropdown
+ROW_H = 28            # every input / button on the form
+HINT_H = 16           # small muted hint line under a field
 
 # (display label, stored payment_method value)
 PAYMENT_METHODS = [
@@ -57,27 +65,44 @@ class BackdateEntryView(QWidget):
 
     # -- ui -----------------------------------------------------------
     def _build_ui(self) -> None:
-        # dialog-style: a centred fixed-width card inside a scroll area so the
-        # tall form stays usable on small windows.
+        # This screen is deliberately NOT the modern card/dashboard look used
+        # elsewhere: it reproduces a traditional native Windows accounting form
+        # (flat grey workspace, compact square inputs, grey buttons, a plain
+        # fixed-height grid). We do that by scoping a stylesheet to THIS view's
+        # content container only (prefixed with #BdContent so it outranks the
+        # global theme) — it overrides the app theme here and nowhere else.
         page = QVBoxLayout(self)
         page.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        holder = QWidget()
-        hb = QHBoxLayout(holder)
-        hb.setContentsMargins(24, 20, 24, 20)
-        card = QFrame()
-        card.setObjectName("Card")
-        card.setFixedWidth(880)
-        hb.addStretch(1)
-        hb.addWidget(card)
-        hb.addStretch(1)
-        scroll.setWidget(holder)
+
+        content = QWidget()
+        content.setObjectName("BdContent")
+        content.setAttribute(Qt.WA_StyledBackground, True)
+        content.setStyleSheet(native_qss("BdContent"))
+        scroll.setWidget(content)
         page.addWidget(scroll)
 
-        root = QVBoxLayout(card)
-        root.setContentsMargins(26, 22, 26, 22)
+        # The whole screen is ONE fixed-width block, centred in the window
+        # (horizontally, and a little above centre vertically) so it stays
+        # balanced at any window size without stretching the controls.
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(24, 28, 24, 24)
+        outer.setSpacing(0)
+        hrow = QHBoxLayout()
+        hrow.setContentsMargins(0, 0, 0, 0)
+        col = QWidget()
+        col.setFixedWidth(CONTENT_W)
+        hrow.addStretch(1)
+        hrow.addWidget(col)
+        hrow.addStretch(1)
+        outer.addStretch(1)
+        outer.addLayout(hrow)
+        outer.addStretch(2)
+
+        root = QVBoxLayout(col)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
         title = QLabel(tr("Past-Date Sale"))
@@ -92,34 +117,63 @@ class BackdateEntryView(QWidget):
         root.addWidget(hint)
 
         today = QDate.currentDate()
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignLeft)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setHorizontalSpacing(16)
+        # Grid (label | field | label | field):
+        #   Date
+        #   Payment     | Customer   (+ balance line under Customer)
+        #   Paid now    (credit only)
+        #   Description
+        #   Product · Qty [unit] · Amount · Add item   (+ stock / carton hints)
+        # Every label and field is TOP-aligned in its cell with the label the
+        # same height as a field, so fields line up even where a cell carries a
+        # small hint line underneath.
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
         form.setVerticalSpacing(10)
+        form.setColumnMinimumWidth(0, LABEL_W)
+        form.setColumnMinimumWidth(2, LABEL_W)
+        form.setColumnStretch(3, 1)
+        top = Qt.AlignTop
+
+        def lbl(text: str) -> QLabel:
+            w = QLabel(text)
+            w.setFixedHeight(ROW_H)
+            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            return w
+
+        def sub_hint() -> QLabel:
+            w = QLabel("")
+            w.setObjectName("Muted")
+            w.setFixedHeight(HINT_H)      # reserved so the layout never jumps
+            return w
 
         # Date: D / M / Y steppers
         self.d_day = QSpinBox(); self.d_day.setRange(1, 31); self.d_day.setValue(today.day())
         self.d_month = QSpinBox(); self.d_month.setRange(1, 12); self.d_month.setValue(today.month())
         self.d_year = QSpinBox(); self.d_year.setRange(2000, today.year()); self.d_year.setValue(today.year())
         date_row = QHBoxLayout()
-        for w, ph in ((self.d_day, "D"), (self.d_month, "M"), (self.d_year, "Y")):
+        date_row.setContentsMargins(0, 0, 0, 0)
+        date_row.setSpacing(8)
+        for w, ph, wd in ((self.d_day, "D", 76), (self.d_month, "M", 76), (self.d_year, "Y", 96)):
             w.setPrefix(tr(ph) + " ")
-            w.setMaximumWidth(90)
+            w.setFixedSize(wd, ROW_H)
             date_row.addWidget(w)
         date_row.addStretch(1)
         date_wrap = QWidget(); date_wrap.setLayout(date_row)
-        form.addRow(tr("Date"), date_wrap)
+        form.addWidget(lbl(tr("Date")), 0, 0, top)
+        form.addWidget(date_wrap, 0, 1, 1, 3, top)
 
         # Payment method
         self.method = QComboBox()
         for label, value in PAYMENT_METHODS:
             self.method.addItem(tr(label), value)
         self.method.currentIndexChanged.connect(self._on_method_changed)
-        form.addRow(tr("Payment"), self.method)
+        self.method.setFixedSize(LEFT_W, ROW_H)
+        form.addWidget(lbl(tr("Payment")), 1, 0, top)
+        form.addWidget(self.method, 1, 1, top)
 
         # Customer (type-ahead over saved customers; required only for credit)
         self.cust_name = QLineEdit()
+        self.cust_name.setFixedHeight(ROW_H)
         self.cust_name.setPlaceholderText(tr("Walk-in — type to find a saved customer"))
         self._cust_suggest = QCompleter(self)
         self._cust_suggest.setCaseSensitivity(Qt.CaseInsensitive)
@@ -128,7 +182,19 @@ class BackdateEntryView(QWidget):
         self._cust_suggest.setMaxVisibleItems(10)
         self.cust_name.setCompleter(self._cust_suggest)
         self._cust_suggest.activated[str].connect(self._on_cust_pick)
-        form.addRow(tr("Customer"), self.cust_name)
+        # what the picked customer currently owes, on a line right under the box
+        self.cust_balance = sub_hint()
+        cust_wrap = QWidget()
+        _cw = QVBoxLayout(cust_wrap)
+        _cw.setContentsMargins(0, 0, 0, 0)
+        _cw.setSpacing(2)
+        _cw.addWidget(self.cust_name)
+        _cw.addWidget(self.cust_balance)
+        # update the outstanding-balance line whenever the typed name changes
+        # (covers typing an exact name as well as clearing the field)
+        self.cust_name.textChanged.connect(self._update_cust_balance)
+        form.addWidget(lbl(tr("Customer")), 1, 2, top)
+        form.addWidget(cust_wrap, 1, 3, top)
 
         # Partial payment: for a credit (udhaar) bill, how much the customer paid
         # at the counter now. The rest goes on their tab. Only shown for credit.
@@ -138,27 +204,37 @@ class BackdateEntryView(QWidget):
         self.paid_now.setDecimals(2)
         self.paid_now.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.paid_now.setPrefix(f"{_sym} ")
+        self.paid_now.setFixedSize(LEFT_W - 130, ROW_H)
         self.paid_method = QComboBox()
         for _m in ("Cash", "Bank", "EasyPaisa", "JazzCash"):
             self.paid_method.addItem(_m, _m)
+        self.paid_method.setFixedSize(122, ROW_H)
         _paid_wrap = QWidget()
         _pr = QHBoxLayout(_paid_wrap)
         _pr.setContentsMargins(0, 0, 0, 0)
-        _pr.setSpacing(6)
-        _pr.addWidget(self.paid_now, 1)
+        _pr.setSpacing(8)
+        _pr.addWidget(self.paid_now)
         _pr.addWidget(self.paid_method)
-        self._paid_label = QLabel(tr("Paid now"))
+        _pr.addStretch(1)
+        self._paid_label = lbl(tr("Paid now"))
         self._paid_wrap = _paid_wrap
         self._form = form
-        form.addRow(self._paid_label, _paid_wrap)
+        form.addWidget(self._paid_label, 2, 0, top)
+        form.addWidget(_paid_wrap, 2, 1, 1, 3, top)
 
         # Description / paper bill number (optional; searchable in Sales History)
         self.notes = QLineEdit()
         self.notes.setPlaceholderText(tr("Paper/bill number or note (optional)"))
-        form.addRow(tr("Description"), self.notes)
+        self.notes.setFixedHeight(ROW_H)
+        form.addWidget(lbl(tr("Description")), 3, 0, top)
+        form.addWidget(self.notes, 3, 1, 1, 3, top)
 
-        # Product (type-ahead)
+        # Item line: Product · Qty [Piece/Carton] · Amount · Add item, all on ONE
+        # row. Carton multiplies by the product's units-per-carton; price stays
+        # per piece; stock is always pieces.
         self.prod = QLineEdit()
+        self.prod.setFixedHeight(ROW_H)
+        self.prod.setMinimumWidth(280)
         self.prod.setPlaceholderText(tr("Type product name…"))
         self._suggest = QCompleter(self)
         self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
@@ -167,69 +243,92 @@ class BackdateEntryView(QWidget):
         self._suggest.setMaxVisibleItems(10)
         self.prod.setCompleter(self._suggest)
         self._suggest.activated[str].connect(self._on_pick)
-        # show the on-hand stock of the chosen product right next to its name
-        prod_row = QHBoxLayout()
-        prod_row.addWidget(self.prod, 1)
-        self.stock_hint = QLabel("")
-        self.stock_hint.setObjectName("Muted")
-        prod_row.addWidget(self.stock_hint)
-        prod_wrap = QWidget(); prod_wrap.setLayout(prod_row)
-        form.addRow(tr("Product"), prod_wrap)
 
-        # Qty + unit (Piece / Carton). Carton multiplies by the product's
-        # units-per-carton; price stays per piece. Stock is always pieces.
         self.qty = QSpinBox()
         self.qty.setRange(1, 1_000_000)
         self.qty.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.qty.setFixedSize(80, ROW_H)
+        self.qty.setObjectName("NoBtn")
         self.unit = QComboBox()
         self.unit.addItem(tr("Piece"), "piece")
         self.unit.addItem(tr("Carton"), "carton")
-        self.unit.setMaximumWidth(120)
+        self.unit.setFixedSize(96, ROW_H)
         self.unit.currentIndexChanged.connect(self._on_unit_changed)
-        self.unit_hint = QLabel("")
-        self.unit_hint.setObjectName("Muted")
-        qty_row = QHBoxLayout()
-        qty_row.addWidget(self.qty, 1)
-        qty_row.addWidget(self.unit)
-        qty_row.addWidget(self.unit_hint)
-        qty_wrap = QWidget(); qty_wrap.setLayout(qty_row)
-        form.addRow(tr("Qty"), qty_wrap)
 
-        # Amount (price each)
         sym, _ = self.controller.currency()
         self.price = QDoubleSpinBox()
         self.price.setRange(0, 100_000_000)
         self.price.setDecimals(2)
         self.price.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.price.setPrefix(f"{sym} ")
-        amount_row = QHBoxLayout()
-        amount_row.addWidget(self.price, 1)
+        self.price.setFixedSize(140, ROW_H)
         add_btn = QPushButton(tr("Add item"))
         add_btn.clicked.connect(self._add_line)
-        amount_row.addWidget(add_btn)
-        amount_wrap = QWidget(); amount_wrap.setLayout(amount_row)
+        add_btn.setFixedSize(96, ROW_H)
         self._amount_label = QLabel(tr("Amount (each)"))
-        form.addRow(self._amount_label, amount_wrap)
+        self._amount_label.setFixedSize(124, ROW_H)
+        self._amount_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        item_row = QHBoxLayout()
+        item_row.setContentsMargins(0, 0, 0, 0)
+        item_row.setSpacing(8)
+        item_row.addWidget(self.prod, 1)
+        item_row.addSpacing(8)
+        _qty_lbl = QLabel(tr("Qty"))
+        _qty_lbl.setFixedHeight(ROW_H)
+        item_row.addWidget(_qty_lbl)
+        item_row.addWidget(self.qty)
+        item_row.addWidget(self.unit)
+        item_row.addWidget(self._amount_label)
+        item_row.addWidget(self.price)
+        item_row.addWidget(add_btn)
+
+        # hints under the item line: on-hand stock (under Product) and the
+        # carton size (under the Piece/Carton selector)
+        self.stock_hint = sub_hint()
+        self.unit_hint = sub_hint()
+        hints_row = QHBoxLayout()
+        hints_row.setContentsMargins(0, 0, 0, 0)
+        hints_row.setSpacing(8)
+        hints_row.addWidget(self.stock_hint, 1)
+        hints_row.addWidget(self.unit_hint)
+        hints_row.addSpacing(124 + 140 + 96 + 3 * 8)   # keep it under Qty/unit
+
+        item_wrap = QWidget()
+        _iw = QVBoxLayout(item_wrap)
+        _iw.setContentsMargins(0, 0, 0, 0)
+        _iw.setSpacing(2)
+        _iw.addLayout(item_row)
+        _iw.addLayout(hints_row)
+        form.addWidget(lbl(tr("Product")), 4, 0, top)
+        form.addWidget(item_wrap, 4, 1, 1, 3, top)
         root.addLayout(form)
 
-        # cart of items on this bill. Kept SHORT so an empty bill doesn't make
-        # the whole form long — it grows a little with items and then scrolls.
+        # Traditional fixed-height product grid. No modern empty-state: the grid
+        # keeps the same height whether or not it has rows (placeholder off).
         self.cart = DataTable(0, len(CART_COLS))
-        self.cart.placeholder = tr("No items yet — add products above.")
+        self.cart.placeholder = ""               # no empty-state illustration
         self.cart.setHorizontalHeaderLabels([tr(c) for c in CART_COLS])
-        self.cart.verticalHeader().setVisible(True)
+        self.cart.setAlternatingRowColors(False)
+        self.cart.setShowGrid(True)
+        vh = self.cart.verticalHeader()
+        vh.setVisible(True)                       # row numbers (1, 2, …)
+        vh.setDefaultSectionSize(30)              # 30px rows
+        vh.setSectionResizeMode(QHeaderView.Fixed)
+        vh.setFixedWidth(30)
+        hh = self.cart.horizontalHeader()
+        hh.setFixedHeight(26)                     # header
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)   # Product takes the width
         self.cart.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.cart.setSelectionMode(QAbstractItemView.SingleSelection)
         self.cart.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.cart.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.cart.setColumnWidth(4, 40)
-        self.cart.setMinimumHeight(84)
-        self.cart.setMaximumHeight(200)
-        self.cart.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        for _c, _w in ((1, 110), (2, 130), (3, 140), (4, 40)):
+            self.cart.setColumnWidth(_c, _w)
+        self.cart.setFixedSize(CONTENT_W, 230)    # fixed visual size
         self.cart.cellClicked.connect(self._on_cell)
-        self.cart.installEventFilter(self)      # Delete key removes a line
+        self.cart.installEventFilter(self)        # Delete key removes a line
         enable_tabular_figures(self.cart)
-        root.addWidget(self.cart)               # no stretch: form stays compact
+        root.addWidget(self.cart)
 
         # One compact footer: status · Total · Discount (last field, by the
         # total) · Reset · Save.
@@ -237,32 +336,45 @@ class BackdateEntryView(QWidget):
         self.flash.setWordWrap(True)
         root.addWidget(self.flash)
 
-        actions = QHBoxLayout()
+        # Footer sits directly under the table and shares the SAME 828px
+        # left-aligned column (it does not span the whole window or drop to the
+        # bottom at larger sizes). A fixed-width wrapper keeps it in line with the
+        # form and grid above.
+        footer = QWidget()
+        footer.setFixedWidth(CONTENT_W)
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(0, 10, 0, 0)
         actions.addStretch(1)
         self.lbl_total = QLabel("")
         self.lbl_total.setObjectName("PageTitle")
         enable_tabular_figures(self.lbl_total)
         actions.addWidget(self.lbl_total)
-        actions.addSpacing(18)
+        actions.addSpacing(22)
         actions.addWidget(QLabel(tr("Discount:")))
         self.discount = QDoubleSpinBox()
         self.discount.setRange(0, 100_000_000)
         self.discount.setDecimals(2)
         self.discount.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.discount.setPrefix(f"{sym} ")
-        self.discount.setMaximumWidth(150)
+        self.discount.setFixedSize(130, ROW_H)
         self.discount.valueChanged.connect(self._update_totals)
         actions.addWidget(self.discount)
-        actions.addSpacing(18)
+        actions.addSpacing(22)
         self.reset_btn = QPushButton(tr("Reset"))
         self.reset_btn.setObjectName("Secondary")
+        self.reset_btn.setFixedSize(96, ROW_H)
         self.reset_btn.clicked.connect(self._reset)
         actions.addWidget(self.reset_btn)
-        self.save_btn = QPushButton(tr("Save bill  (Ctrl+Enter)"))
-        self.save_btn.setMinimumHeight(40)
+        actions.addSpacing(10)
+        self.save_btn = QPushButton(tr("Save bill (Ctrl+Enter)"))
+        self.save_btn.setFixedSize(170, 38)
         self.save_btn.clicked.connect(self._save)
         actions.addWidget(self.save_btn)
-        root.addLayout(actions)
+        root.addWidget(footer)
+
+        # Push everything up so the compact block stays top-left-anchored and
+        # doesn't spread vertically when the window is maximised.
+        root.addStretch(1)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._save)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._save)
@@ -392,13 +504,9 @@ class BackdateEntryView(QWidget):
         self.cust_name.setPlaceholderText(
             tr("Customer name (required)") if credit else tr("Walk-in"))
         # 'Paid now' (partial payment) only makes sense for a credit (udhaar)
-        # bill. Hide the whole form row via the layout (setVisible on the widgets
-        # alone doesn't reliably collapse a QFormLayout row).
-        try:
-            self._form.setRowVisible(self._paid_wrap, credit)
-        except (AttributeError, RuntimeError):
-            self._paid_label.setVisible(credit)
-            self._paid_wrap.setVisible(credit)
+        # bill. In the grid layout its row collapses when both cells are hidden.
+        self._paid_label.setVisible(credit)
+        self._paid_wrap.setVisible(credit)
         if not credit:
             self.paid_now.setValue(0)
 
@@ -475,6 +583,28 @@ class BackdateEntryView(QWidget):
         """Match the typed name to a saved customer (exact, case-insensitive)."""
         c = self._cust_index.get(self.cust_name.text().strip().lower())
         return c["id"] if c else None
+
+    def _update_cust_balance(self) -> None:
+        """Show the matched customer's current outstanding balance under the
+        Customer field. Cleared for a walk-in / unmatched name. Positive means
+        the customer owes us; negative means they are in credit."""
+        cid = self._resolve_customer_id()
+        if cid is None:
+            self.cust_balance.setText("")
+            return
+        try:
+            bal = self.controller.customer_balance_owed(cid)
+        except Exception:  # pragma: no cover - never block the form on this
+            self.cust_balance.setText("")
+            return
+        if bal > 0:
+            self.cust_balance.setText(tr("Owes: {amt}").format(
+                amt=self.controller.fmt(bal)))
+        elif bal < 0:
+            self.cust_balance.setText(tr("In credit: {amt}").format(
+                amt=self.controller.fmt(-bal)))
+        else:
+            self.cust_balance.setText(tr("Settled — owes nothing"))
 
     def _reload(self) -> None:
         """Nav hook: keep product + customer lists fresh without wiping a bill."""
