@@ -114,6 +114,22 @@ def run(db: Database) -> None:
     check(hist["rows"][0]["line_count"] == 2 and hist["rows"][0]["total_qty"] == 20,
           "history shows line count and total qty")
 
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    try:
+        purchases.create_purchase(supplier_id=sid, purchase_date=_fut,
+            items=[{"product_id": p1, "qty": 1, "unit_cost_minor": 1000}])
+        check(False, "future purchase date should raise")
+    except ValidationError:
+        check(True, "create_purchase rejects a future date")
+    try:
+        purchases.create_purchase_return(supplier_id=sid, return_date=_fut,
+            items=[{"product_id": p1, "qty": 1, "unit_cost_minor": 1000}])
+        check(False, "future purchase-return date should raise")
+    except ValidationError:
+        check(True, "create_purchase_return rejects a future date")
+
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:

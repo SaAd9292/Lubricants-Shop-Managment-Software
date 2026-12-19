@@ -77,6 +77,16 @@ def run(db):
     check(summ["today_expenses_minor"] == 1200000 + 300000,
           "dashboard today-expenses sums today's rows")
 
+    print("\n[future-date guard] entry rejected")
+    from datetime import date as _date, timedelta as _td
+    _fut = (_date.today() + _td(days=100)).isoformat()
+    try:
+        svc.create({"expense_date": _fut + " 00:00:00", "category": "Rent",
+                    "amount_minor": 100})
+        check(False, "future expense date should raise")
+    except ValidationError:
+        check(True, "expense create rejects a future date")
+
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -321,6 +322,7 @@ class PayableService:
             new_date = row["payment_date"]
         else:
             pd = payment_date.strip()
+            ensure_not_future(pd, label="payment date")
             new_date = f"{pd} 12:00:00" if len(pd) == 10 else pd
         self.db.execute(
             "UPDATE supplier_payments SET supplier_id=?, amount_minor=?, method=?, "
@@ -347,6 +349,7 @@ class PayableService:
         amount_minor = int(amount_minor)
         if amount_minor <= 0:
             raise ValidationError("Payment amount must be greater than zero.")
+        ensure_not_future(payment_date, label="payment date")
         cur = self.db.execute(
             "INSERT INTO supplier_payments (supplier_id, purchase_id, amount_minor, "
             "method, notes, payment_date) "

@@ -15,7 +15,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QDate, QEvent, QStringListModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDateEdit, QDialog,
-    QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QDoubleSpinBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -23,8 +23,13 @@ from PySide6.QtWidgets import (
 from ..app_context import AppContext
 from ..core import money
 from ..controllers.sale_controller import SaleController
+from ..ui.native_style import native_qss
 
 CART_COLS = ["Product", "Qty", "Refund", "Line total", ""]
+
+LABEL_W = 100        # label column
+ROW_H = 28           # every input / button
+HINT_H = 16          # small muted hint line under a field
 
 # (display label, stored method value)
 REFUND_METHODS = [
@@ -49,14 +54,24 @@ class NoReceiptReturnDialog(QDialog):
         self._name_index: dict[str, dict] = {}
         self.result_data: dict | None = None
         self.setWindowTitle("Return without receipt")
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(720)
         self._build_ui()
         self._refresh_products()
 
     # -- ui -----------------------------------------------------------
     def _build_ui(self) -> None:
+        # Same compact desktop look as the Past-Date Sale screen (scoped to this
+        # dialog only). Order, top to bottom:
+        #   Return date
+        #   Refund via            (+ Customer when crediting an account)
+        #   Product · Qty [Piece/Carton]   (one line, carton hint underneath)
+        #   Refund amount · Add item
+        #   items
+        #   Reason
+        self.setObjectName("NrDialog")
+        self.setStyleSheet(native_qss("NrDialog"))
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
+        root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(12)
 
         hint = QLabel(
@@ -67,84 +82,37 @@ class NoReceiptReturnDialog(QDialog):
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignLeft)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setHorizontalSpacing(16)
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
         form.setVerticalSpacing(10)
+        form.setColumnMinimumWidth(0, LABEL_W)
+        form.setColumnStretch(1, 1)
+        top = Qt.AlignTop
 
-        # Product (type-ahead)
-        self.prod = QLineEdit()
-        self.prod.setPlaceholderText("Type product name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self._suggest.setMaxVisibleItems(10)
-        self.prod.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._on_pick)
-        self.prod.installEventFilter(self)
-        form.addRow("Product", self.prod)
+        def lbl(text: str) -> QLabel:
+            w = QLabel(text)
+            w.setFixedHeight(ROW_H)
+            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            return w
 
-        # Qty + unit (Piece / Carton). Carton multiplies by the product's
-        # units-per-carton; the refund hint stays per piece. Stock is pieces.
-        self.qty = QSpinBox()
-        self.qty.setRange(1, 1_000_000)
-        self.qty.setButtonSymbols(QAbstractSpinBox.PlusMinus)
-        self.qty.setMinimumHeight(34)
-        self.qty.valueChanged.connect(self._sync_refund_default)
-        self.unit = QComboBox()
-        self.unit.addItem("Piece", "piece")
-        self.unit.addItem("Carton", "carton")
-        self.unit.setMaximumWidth(120)
-        self.unit.currentIndexChanged.connect(self._on_unit_changed)
-        self.unit_hint = QLabel("")
-        self.unit_hint.setObjectName("Muted")
-        qty_row = QHBoxLayout()
-        qty_row.addWidget(self.qty, 1)
-        qty_row.addWidget(self.unit)
-        qty_row.addWidget(self.unit_hint)
-        qty_wrap = QWidget(); qty_wrap.setLayout(qty_row)
-        form.addRow("Qty", qty_wrap)
+        # Return date (never in the future)
+        self.ret_date = QDateEdit()
+        self.ret_date.setCalendarPopup(True)
+        self.ret_date.setDisplayFormat("dd MMM yyyy")
+        self.ret_date.setMaximumDate(QDate.currentDate())
+        self.ret_date.setDate(QDate.currentDate())
+        self.ret_date.setFixedSize(150, ROW_H)
+        form.addWidget(lbl("Return date"), 0, 0, top)
+        form.addWidget(self.ret_date, 0, 1, Qt.AlignLeft | Qt.AlignTop)
 
-        # Refund (total for this line)
-        sym, _ = self.controller.currency()
-        self.refund = QDoubleSpinBox()
-        self.refund.setRange(0, 100_000_000)
-        self.refund.setDecimals(2)
-        self.refund.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.refund.setPrefix(f"{sym} ")
-        add_row = QHBoxLayout()
-        add_row.addWidget(self.refund, 1)
-        add_btn = QPushButton("Add item")
-        add_btn.clicked.connect(self._add_line)
-        add_row.addWidget(add_btn)
-        add_wrap = QWidget(); add_wrap.setLayout(add_row)
-        form.addRow("Refund (line)", add_wrap)
-        root.addLayout(form)
-
-        # cart of lines
-        self.cart = QTableWidget(0, len(CART_COLS))
-        self.cart.setHorizontalHeaderLabels(CART_COLS)
-        self.cart.verticalHeader().setVisible(False)
-        self.cart.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.cart.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.cart.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.cart.setColumnWidth(4, 40)
-        self.cart.cellClicked.connect(self._on_cell)
-        root.addWidget(self.cart, 1)
-
-        # method + reason
-        mrow = QFormLayout()
-        mrow.setHorizontalSpacing(16)
+        # Refund via (+ Customer, only when the refund is credited to an account)
         self.method = QComboBox()
         for label, value in REFUND_METHODS:
             self.method.addItem(label, value)
+        self.method.setFixedSize(240, ROW_H)
         self.method.currentIndexChanged.connect(self._on_method_changed)
-        mrow.addRow("Refund via", self.method)
-
-        # Customer (only needed when the refund is credited to an account)
         self.cust = QLineEdit()
+        self.cust.setFixedHeight(ROW_H)
         self.cust.setPlaceholderText("Customer (required to credit the account)")
         self._cust_index: dict[str, int] = {}
         self._cust_completer = QCompleter(self)
@@ -154,32 +122,133 @@ class NoReceiptReturnDialog(QDialog):
         self.cust.setCompleter(self._cust_completer)
         self._refresh_customers()
         self._cust_label = QLabel("Customer")
-        mrow.addRow(self._cust_label, self.cust)
+        self._cust_label.setFixedHeight(ROW_H)
+        via_row = QHBoxLayout()
+        via_row.setContentsMargins(0, 0, 0, 0)
+        via_row.setSpacing(8)
+        via_row.addWidget(self.method)
+        via_row.addSpacing(8)
+        via_row.addWidget(self._cust_label)
+        via_row.addWidget(self.cust, 100)
+        via_row.addStretch(1)          # keeps Refund via left when Customer is hidden
+        via_wrap = QWidget(); via_wrap.setLayout(via_row)
         self._cust_row_widgets = (self._cust_label, self.cust)
-        self.ret_date = QDateEdit()
-        self.ret_date.setCalendarPopup(True)
-        self.ret_date.setDisplayFormat("dd MMM yyyy")
-        self.ret_date.setMaximumDate(QDate.currentDate())
-        self.ret_date.setDate(QDate.currentDate())
-        mrow.addRow("Return date", self.ret_date)
+        form.addWidget(lbl("Refund via"), 1, 0, top)
+        form.addWidget(via_wrap, 1, 1, top)
+
+        # Product + Qty + unit on ONE line. Carton multiplies by the product's
+        # units-per-carton; the refund hint stays per piece. Stock is pieces.
+        self.prod = QLineEdit()
+        self.prod.setFixedHeight(ROW_H)
+        self.prod.setPlaceholderText("Type product name…")
+        self._suggest = QCompleter(self)
+        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
+        self._suggest.setFilterMode(Qt.MatchContains)
+        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
+        self._suggest.setMaxVisibleItems(10)
+        self.prod.setCompleter(self._suggest)
+        self._suggest.activated[str].connect(self._on_pick)
+        self.prod.installEventFilter(self)
+        self.qty = QSpinBox()
+        self.qty.setRange(1, 1_000_000)
+        self.qty.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.qty.setObjectName("NoBtn")
+        self.qty.setFixedSize(80, ROW_H)
+        self.qty.valueChanged.connect(self._sync_refund_default)
+        self.unit = QComboBox()
+        self.unit.addItem("Piece", "piece")
+        self.unit.addItem("Carton", "carton")
+        self.unit.setFixedSize(96, ROW_H)
+        self.unit.currentIndexChanged.connect(self._on_unit_changed)
+        self.unit_hint = QLabel("")
+        self.unit_hint.setObjectName("Muted")
+        self.unit_hint.setFixedHeight(HINT_H)
+        _qty_lbl = QLabel("Qty")
+        _qty_lbl.setFixedHeight(ROW_H)
+        item_row = QHBoxLayout()
+        item_row.setContentsMargins(0, 0, 0, 0)
+        item_row.setSpacing(8)
+        item_row.addWidget(self.prod, 1)
+        item_row.addSpacing(6)
+        item_row.addWidget(_qty_lbl)
+        item_row.addWidget(self.qty)
+        item_row.addWidget(self.unit)
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(0, 0, 0, 0)
+        hint_row.addStretch(1)
+        hint_row.addWidget(self.unit_hint)
+        item_wrap = QWidget()
+        _iw = QVBoxLayout(item_wrap)
+        _iw.setContentsMargins(0, 0, 0, 0)
+        _iw.setSpacing(2)
+        _iw.addLayout(item_row)
+        _iw.addLayout(hint_row)
+        form.addWidget(lbl("Product"), 2, 0, top)
+        form.addWidget(item_wrap, 2, 1, top)
+
+        # Refund amount for this line + Add item
+        sym, _ = self.controller.currency()
+        self.refund = QDoubleSpinBox()
+        self.refund.setRange(0, 100_000_000)
+        self.refund.setDecimals(2)
+        self.refund.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.refund.setPrefix(f"{sym} ")
+        self.refund.setFixedSize(180, ROW_H)
+        add_btn = QPushButton("Add item")
+        add_btn.setFixedSize(96, ROW_H)
+        add_btn.clicked.connect(self._add_line)
+        add_row = QHBoxLayout()
+        add_row.setContentsMargins(0, 0, 0, 0)
+        add_row.setSpacing(8)
+        add_row.addWidget(self.refund)
+        add_row.addWidget(add_btn)
+        add_row.addStretch(1)
+        add_wrap = QWidget(); add_wrap.setLayout(add_row)
+        form.addWidget(lbl("Refund amount"), 3, 0, top)
+        form.addWidget(add_wrap, 3, 1, top)
+        root.addLayout(form)
+
+        # cart of lines
+        self.cart = QTableWidget(0, len(CART_COLS))
+        self.cart.setHorizontalHeaderLabels(CART_COLS)
+        self.cart.verticalHeader().setVisible(False)
+        self.cart.verticalHeader().setDefaultSectionSize(28)
+        self.cart.horizontalHeader().setFixedHeight(26)
+        self.cart.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cart.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.cart.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for _c, _w in ((1, 70), (2, 110), (3, 110), (4, 36)):
+            self.cart.setColumnWidth(_c, _w)
+        self.cart.setMinimumHeight(170)
+        self.cart.cellClicked.connect(self._on_cell)
+        root.addWidget(self.cart, 1)
+
+        # Reason at the bottom
+        rgrid = QGridLayout()
+        rgrid.setHorizontalSpacing(12)
+        rgrid.setColumnMinimumWidth(0, LABEL_W)
+        rgrid.setColumnStretch(1, 1)
         self.reason = QLineEdit()
+        self.reason.setFixedHeight(ROW_H)
         self.reason.setPlaceholderText("Reason / note (optional)")
-        mrow.addRow("Reason", self.reason)
-        root.addLayout(mrow)
+        rgrid.addWidget(lbl("Reason"), 0, 0)
+        rgrid.addWidget(self.reason, 0, 1)
+        root.addLayout(rgrid)
 
         # total + actions
         foot = QHBoxLayout()
+        foot.setContentsMargins(0, 4, 0, 0)
         self.total_lbl = QLabel("")
         self.total_lbl.setStyleSheet("font-weight:700; font-size:15px;")
         foot.addWidget(self.total_lbl)
         foot.addStretch(1)
         cancel = QPushButton("Cancel")
         cancel.setObjectName("Secondary")
+        cancel.setFixedSize(96, ROW_H)
         cancel.clicked.connect(self.reject)
         foot.addWidget(cancel)
         self.ok_btn = QPushButton("Record return")
-        self.ok_btn.setObjectName("Success")
-        self.ok_btn.setMinimumHeight(36)
+        self.ok_btn.setFixedSize(140, 34)
         self.ok_btn.clicked.connect(self._process)
         self.ok_btn.setEnabled(False)
         foot.addWidget(self.ok_btn)

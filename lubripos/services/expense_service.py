@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -136,6 +137,8 @@ class ExpenseService:
     # -- helpers ------------------------------------------------------
     def _validate(self, data: dict[str, Any], *, creating: bool) -> dict[str, Any]:
         clean = {k: v for k, v in data.items() if k in _EDITABLE}
+        if "expense_date" in clean:
+            ensure_not_future(clean["expense_date"], label="expense date")
         if "category" in clean:
             clean["category"] = (clean["category"] or "").strip()
         if creating and not clean.get("category"):

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -38,6 +39,7 @@ class TransferService:
                         user_id: int | None = None) -> int:
         """Record a move of `amount_minor` from one place to another, where None
         means the cash till and an int is a payment_accounts id."""
+        ensure_not_future(transfer_date, label="transfer date")
         amount_minor = int(amount_minor)
         if amount_minor <= 0:
             raise ValidationError("Transfer amount must be greater than zero.")

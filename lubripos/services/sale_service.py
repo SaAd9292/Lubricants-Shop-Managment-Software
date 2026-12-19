@@ -22,6 +22,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import InsufficientStockError, NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..core.money import apply_tax
@@ -39,6 +40,7 @@ def _norm_return_date(value: str | None) -> str:
     if not value:
         return now.strftime("%Y-%m-%d %H:%M:%S")
     v = value.strip()
+    ensure_not_future(v, label="return date")
     if len(v) == 10:   # date only -> attach the current time
         return f"{v} {now.strftime('%H:%M:%S')}"
     return v
@@ -76,6 +78,7 @@ class SaleService:
         unit_price_minor is optional; if omitted the product's current sale
         price is used. Returns a summary dict (id, invoice_no, totals, change).
         """
+        ensure_not_future(sale_date, label="sale date")
         if not items:
             raise ValidationError("Cart is empty.")
         if discount_minor < 0:
@@ -127,6 +130,7 @@ class SaleService:
                 account_name = acc["name"]
 
             cur = conn.execute(
+                # no future-dated sales (see core.dates)
                 "INSERT INTO sales (invoice_no, sale_date, cashier_id, cashier_name, "
                 "subtotal_minor, discount_minor, tax_label, tax_rate_bps, tax_minor, "
                 "grand_total_minor, payment_method, payment_account_id, "

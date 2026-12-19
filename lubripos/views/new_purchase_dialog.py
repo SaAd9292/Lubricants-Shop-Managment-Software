@@ -18,9 +18,9 @@ from __future__ import annotations
 from PySide6.QtCore import QDate, QEvent, QStringListModel, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDateEdit, QDialog,
-    QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QDoubleSpinBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..controllers.purchase_controller import PurchaseController
@@ -44,8 +44,8 @@ class NewPurchaseDialog(QDialog):
         # buttons, and freely resizable.
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
                             | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
-        self.setMinimumSize(900, 560)
-        self.resize(1060, 915)
+        self.setMinimumSize(900, 520)
+        self.resize(1060, 720)
         self._cart_sized = False
         self._build_ui()
         self._refresh_products()
@@ -95,33 +95,46 @@ class NewPurchaseDialog(QDialog):
         hint.setObjectName("Muted")
         root.addWidget(hint)
 
-        # ---- header: supplier / date / bill no / notes ----
-        header = QFormLayout()
+        # ---- header: two pairs per row to save vertical space ----
+        #   Supplier | Date
+        #   Supplier invoice # | Notes
+        header = QGridLayout()
         header.setHorizontalSpacing(16)
-        header.setVerticalSpacing(12)
+        header.setVerticalSpacing(10)
+        header.setColumnStretch(1, 1)
+        header.setColumnStretch(3, 1)
         self.supplier = QComboBox()
         self.supplier.addItem("— Select supplier —", None)
         for s in self.controller.active_suppliers():
             self.supplier.addItem(s["name"], s["id"])
-        header.addRow("Supplier", self.supplier)
+        header.addWidget(QLabel("Supplier"), 0, 0)
+        header.addWidget(self.supplier, 0, 1)
         self.date = QDateEdit()
         self.date.setCalendarPopup(True)
         self.date.setDisplayFormat("yyyy-MM-dd")
         self.date.setDate(QDate.currentDate())
         self.date.setMaximumDate(QDate.currentDate())
-        header.addRow("Date", self.date)
+        header.addWidget(QLabel("Date"), 0, 2)
+        header.addWidget(self.date, 0, 3)
         self.invoice_no = QLineEdit()
         self.invoice_no.setPlaceholderText("Supplier's invoice/bill no (optional)")
-        header.addRow("Supplier invoice #", self.invoice_no)
+        header.addWidget(QLabel("Supplier invoice #"), 1, 0)
+        header.addWidget(self.invoice_no, 1, 1)
         self.notes = QLineEdit()
         self.notes.setPlaceholderText("Notes (optional)")
-        header.addRow("Notes", self.notes)
+        header.addWidget(QLabel("Notes"), 1, 2)
+        header.addWidget(self.notes, 1, 3)
         root.addLayout(header)
 
-        # ---- line entry row (keyboard-driven) ----
-        entry = QFormLayout()
+        # ---- line entry (keyboard-driven), compact two-row grid ----
+        #   Product (wide) | Qty [Piece/Carton] | Unit cost
+        #   Disc (line) + Add item
+        entry = QGridLayout()
         entry.setHorizontalSpacing(16)
-        entry.setVerticalSpacing(12)
+        entry.setVerticalSpacing(10)
+        entry.setColumnStretch(1, 2)
+        entry.setColumnStretch(3, 1)
+        entry.setColumnStretch(5, 1)
         self.prod = QLineEdit()
         self.prod.setPlaceholderText("Type product name…")
         self._suggest = QCompleter(self)
@@ -140,7 +153,8 @@ class NewPurchaseDialog(QDialog):
         browse.clicked.connect(self._browse_product)
         prod_row.addWidget(browse)
         prod_wrap = QWidget(); prod_wrap.setLayout(prod_row)
-        entry.addRow("Product", prod_wrap)
+        entry.addWidget(QLabel("Product"), 0, 0)
+        entry.addWidget(prod_wrap, 0, 1)
 
         self.qty = QSpinBox()
         self.qty.setRange(1, 1_000_000)
@@ -158,7 +172,8 @@ class NewPurchaseDialog(QDialog):
         qty_row.addWidget(self.unit)
         qty_row.addWidget(self.unit_hint)
         qty_wrap = QWidget(); qty_wrap.setLayout(qty_row)
-        entry.addRow("Qty", qty_wrap)
+        entry.addWidget(QLabel("Qty"), 0, 2)
+        entry.addWidget(qty_wrap, 0, 3)
 
         self.cost = QDoubleSpinBox()
         self.cost.setRange(0, 1_000_000_000)
@@ -168,7 +183,8 @@ class NewPurchaseDialog(QDialog):
         self.cost.setGroupSeparatorShown(True)
         self.cost.setPrefix(f"{self._symbol} ")
         self._cost_label = QLabel("Unit cost/pc")
-        entry.addRow(self._cost_label, self.cost)
+        entry.addWidget(self._cost_label, 0, 4)
+        entry.addWidget(self.cost, 0, 5)
 
         self.line_disc = QDoubleSpinBox()
         self.line_disc.setRange(0, 1_000_000_000)
@@ -183,7 +199,8 @@ class NewPurchaseDialog(QDialog):
         add_btn.clicked.connect(self._add_line)
         disc_row.addWidget(add_btn)
         disc_wrap = QWidget(); disc_wrap.setLayout(disc_row)
-        entry.addRow("Disc (line)", disc_wrap)
+        entry.addWidget(QLabel("Disc (line)"), 1, 0)
+        entry.addWidget(disc_wrap, 1, 1, 1, 5)
         root.addLayout(entry)
 
         # Enter flows through the WHOLE form: Supplier -> Date -> Bill no ->
@@ -221,13 +238,16 @@ class NewPurchaseDialog(QDialog):
         self.table.installEventFilter(self)
         root.addWidget(self.table)
 
-        # ---- totals block (right-aligned) + amount paid ----
-        totals = QFormLayout()
+        # ---- totals: Subtotal, then Bill discount | Advance tax side by side,
+        #      Grand total, and Amount paid now (compact grid) ----
+        totals = QGridLayout()
         totals.setHorizontalSpacing(16)
         totals.setVerticalSpacing(10)
-        totals.setLabelAlignment(Qt.AlignRight)
+        totals.setColumnStretch(1, 1)
+        totals.setColumnStretch(3, 1)
         self.subtotal_lbl = QLabel(self.controller.fmt(0))
-        totals.addRow("Subtotal", self.subtotal_lbl)
+        totals.addWidget(QLabel("Subtotal"), 0, 0)
+        totals.addWidget(self.subtotal_lbl, 0, 1)
 
         self.bill_disc = QDoubleSpinBox()
         self.bill_disc.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -237,7 +257,8 @@ class NewPurchaseDialog(QDialog):
         self.bill_disc.setRange(0, 1_000_000_000)
         self.bill_disc.setPrefix(f"{self._symbol} ")
         self.bill_disc.valueChanged.connect(self._recompute)
-        totals.addRow("Bill discount", self.bill_disc)
+        totals.addWidget(QLabel("Bill discount"), 1, 0)
+        totals.addWidget(self.bill_disc, 1, 1)
 
         self.adv_tax = QDoubleSpinBox()
         self.adv_tax.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -248,11 +269,13 @@ class NewPurchaseDialog(QDialog):
         self.adv_tax.setPrefix(f"{self._symbol} ")
         self.adv_tax.setToolTip("Advance / withholding tax — actual amount, added to the bill.")
         self.adv_tax.valueChanged.connect(self._recompute)
-        totals.addRow("Advance tax", self.adv_tax)
+        totals.addWidget(QLabel("Advance tax"), 1, 2)
+        totals.addWidget(self.adv_tax, 1, 3)
 
         self.total_lbl = QLabel(self.controller.fmt(0))
         self.total_lbl.setStyleSheet("font-size: 18px; font-weight: 700;")
-        totals.addRow("Grand total", self.total_lbl)
+        totals.addWidget(QLabel("Grand total"), 2, 0)
+        totals.addWidget(self.total_lbl, 2, 1)
 
         self.paid = QDoubleSpinBox()
         self.paid.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -263,10 +286,11 @@ class NewPurchaseDialog(QDialog):
         self.paid.setPrefix(f"{self._symbol} ")
         self.paid.valueChanged.connect(self._update_credit)
         self.paid.setToolTip("How much you pay the supplier now. 0 = fully on credit.")
-        totals.addRow("Amount paid now", self.paid)
+        totals.addWidget(QLabel("Amount paid now"), 3, 0)
+        totals.addWidget(self.paid, 3, 1)
         self.credit_lbl = QLabel("")
         self.credit_lbl.setObjectName("Muted")
-        totals.addRow("", self.credit_lbl)
+        totals.addWidget(self.credit_lbl, 4, 1, 1, 3)
         root.addLayout(totals)
 
         # ---- dialog actions ----

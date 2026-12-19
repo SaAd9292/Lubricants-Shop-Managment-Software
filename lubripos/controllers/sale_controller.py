@@ -66,6 +66,11 @@ class SaleController:
     def customer_products(self, customer_id: int) -> list[dict]:
         return self.customers.purchased_products(customer_id)
 
+    def customer_balance_owed(self, customer_id: int) -> int:
+        """Current outstanding balance for a customer, in minor units (positive =
+        they owe us, negative = they are in credit)."""
+        return self.customers.balance_owed(customer_id)
+
     # -- checkout -----------------------------------------------------
     def checkout(self, *, lines: list[dict[str, Any]], discount: float = 0,
                  payment_method: str = "cash", payment_account_id: int | None = None,

@@ -12,6 +12,7 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -27,6 +28,7 @@ def _norm_payment_date(value: str | None) -> str:
     if not value:
         return now.strftime("%Y-%m-%d %H:%M:%S")
     v = value.strip()
+    ensure_not_future(v, label="payment date")
     if len(v) == 10:
         return f"{v} {now.strftime('%H:%M:%S')}"
     return v

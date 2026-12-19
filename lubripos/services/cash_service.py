@@ -28,6 +28,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
+from ..core.dates import ensure_not_future
 from ..database.connection import Database
 
 
@@ -168,6 +169,7 @@ class CashService:
         difference = counted - expected (positive = over, negative = short).
         Record only — it does NOT change Cash in Hand, so a real discrepancy
         stays visible."""
+        ensure_not_future(day, label="count date")
         day = (day or date.today().isoformat())[:10]
         counted = int(counted_minor)
         expected = (self.todays_takings(day) if expected_minor is None
