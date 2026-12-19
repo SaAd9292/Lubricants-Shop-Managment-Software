@@ -55,7 +55,7 @@ class ReportController:
         if key == "low_stock":
             return rs.low_stock()
         if key == "purchases":
-            return rs.purchases(date_from, date_to)
+            return rs.purchases(date_from, date_to, brand_id=brand_id)
         if key == "expenses":
             return rs.expenses(date_from, date_to)
         if key == "cash_ledger":

@@ -962,13 +962,23 @@ class ReportService:
         }
 
     # ---- 6. Purchase Report (itemized) -----------------------------
-    def purchases(self, date_from: str, date_to: str) -> dict[str, Any]:
+    def purchases(self, date_from: str, date_to: str,
+                  brand_id: int | None = None) -> dict[str, Any]:
         # One row per purchased line item so the report records WHAT was bought
         # and AT WHAT price, not just a per-purchase total. Product name is
-        # joined from products (COALESCE guards a removed product).
+        # joined from products (COALESCE guards a removed product). Optional
+        # brand filter narrows to that brand's products. Each row also carries
+        # its purchase_id (not a visible column) so the screen can open the
+        # full purchase on double-click.
         lo, hi = date_from, date_to + " 23:59:59"
+        where = "p.purchase_date BETWEEN ? AND ?"
+        params: list[Any] = [lo, hi]
+        if brand_id:
+            where += " AND pr.brand_id = ?"
+            params.append(brand_id)
         rows = self.db.query(
-            """SELECT substr(p.purchase_date,1,10) AS date,
+            f"""SELECT p.id AS purchase_id,
+                  substr(p.purchase_date,1,10) AS date,
                   COALESCE(s.name, '—') AS supplier,
                   COALESCE(pr.name, '(removed product)') AS product,
                   pi.qty AS qty,
@@ -978,17 +988,24 @@ class ReportService:
                JOIN purchases p ON p.id = pi.purchase_id
                LEFT JOIN suppliers s ON s.id = p.supplier_id
                LEFT JOIN products pr ON pr.id = pi.product_id
-               WHERE p.purchase_date BETWEEN ? AND ?
+               WHERE {where}
                ORDER BY p.purchase_date DESC, p.id DESC, pi.id""",
-            (lo, hi))
+            tuple(params))
         data = [dict(r) for r in rows]
         agg = self.db.query_one(
-            """SELECT COUNT(*) n, COALESCE(SUM(pi.qty),0) qty,
+            f"""SELECT COUNT(*) n, COALESCE(SUM(pi.qty),0) qty,
                   COALESCE(SUM(pi.line_total_minor),0) total
                FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
-               WHERE p.purchase_date BETWEEN ? AND ?""", (lo, hi))
+               LEFT JOIN products pr ON pr.id = pi.product_id
+               WHERE {where}""", tuple(params))
+        title = "Purchase Report"
+        if brand_id:
+            brow = self.db.query_one("SELECT name FROM brands WHERE id = ?", (brand_id,))
+            bname = (brow["name"] if brow else "").strip()
+            if bname:
+                title = f"{bname} Purchase Report"
         return {
-            "key": "purchases", "title": "Purchase Report", "subtitle": f"{date_from} to {date_to}",
+            "key": "purchases", "title": title, "subtitle": f"{date_from} to {date_to}",
             "columns": [
                 _col("date", "Date"), _col("supplier", "Supplier"),
                 _col("product", "Product"), _col("qty", "Qty", "right"),

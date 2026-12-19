@@ -12,13 +12,17 @@ the Day-Close report automatically.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QDate, QEvent, QStringListModel, QUrl
+import os
+import tempfile
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QDate, QEvent, QStringListModel, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QCompleter, QDateEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QStackedWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
@@ -26,6 +30,7 @@ from ..controllers.customer_controller import CustomerController
 from ..controllers.payment_account_controller import PaymentAccountController
 from ..controllers.transfer_controller import TransferController
 from ..core.session import current_session
+from ..reports.report_exporter import to_pdf
 from ..ui.toast import show_toast
 from ..ui.widgets import FlowLayout
 
@@ -46,7 +51,17 @@ class CashRecoveryView(QWidget):
 
     # -- ui -----------------------------------------------------------
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        # Two pages in one screen: the recovery form, and the history page
+        # (opened from "Recovery history", closed with Back) — no pop-up window.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack)
+        form_page = QWidget()
+        self.stack.addWidget(form_page)
+        self.history_page: RecoveryHistoryPanel | None = None
+
+        root = QVBoxLayout(form_page)
         root.setContentsMargins(28, 28, 28, 28)
 
         title_row = QHBoxLayout()
@@ -375,9 +390,18 @@ class CashRecoveryView(QWidget):
 
     # -- history ------------------------------------------------------
     def _open_history(self) -> None:
-        dlg = RecoveryHistoryDialog(self.controller, self.pay_ctl, self)
-        dlg.exec()
-        # a reversal changes balances — refresh the current customer view
+        """Show recovery history as a page in this screen (Back returns)."""
+        if self.history_page is None:
+            self.history_page = RecoveryHistoryPanel(self.controller, self.pay_ctl)
+            self.history_page.back_requested.connect(self._close_history)
+            self.stack.addWidget(self.history_page)
+        else:
+            self.history_page.refresh()
+        self.stack.setCurrentWidget(self.history_page)
+
+    def _close_history(self) -> None:
+        self.stack.setCurrentIndex(0)
+        # a reversal/edit changes balances — refresh the current customer view
         self._refresh_customers()
         self._sync_customer()
 
@@ -387,20 +411,42 @@ class CashRecoveryView(QWidget):
         dlg.exec()
 
 
-class RecoveryHistoryDialog(QDialog):
-    """List recoveries AND payouts (money in / money out) with a From/To filter,
-    an edit (recoveries only) and a per-selection Reverse for either."""
+class RecoveryHistoryPanel(QWidget):
+    """Recovery & payout history as a full page of the Cash Recovery screen:
+    recoveries AND payouts (money in / money out) with a From/To filter, an
+    edit (recoveries only), a per-selection Reverse for either, and Print."""
 
     _COLS = ["Date", "Type", "Customer", "Amount", "Method", "Account", "Note"]
+
+    back_requested = Signal()
 
     def __init__(self, controller: CustomerController, pay_ctl=None,
                  parent=None) -> None:
         super().__init__(parent)
         self.controller = controller
         self.pay_ctl = pay_ctl
-        self.setWindowTitle("Recovery & payout history")
-        self.resize(820, 520)
+        self._rows: list[dict] = []
+        self._totals = (0, 0)
         root = QVBoxLayout(self)
+        root.setContentsMargins(28, 28, 28, 28)
+
+        title_row = QHBoxLayout()
+        self.back_btn = QPushButton("← Back")
+        self.back_btn.setObjectName("Secondary")
+        self.back_btn.setToolTip("Back to Cash Recovery (Esc)")
+        self.back_btn.setShortcut(Qt.Key_Escape)
+        self.back_btn.clicked.connect(self.back_requested.emit)
+        title_row.addWidget(self.back_btn)
+        title = QLabel("Recovery & payout history")
+        title.setObjectName("PageTitle")
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        self.print_btn = QPushButton("Print")
+        self.print_btn.setObjectName("Secondary")
+        self.print_btn.setToolTip("Print / save this list (the dates shown) as a PDF")
+        self.print_btn.clicked.connect(self._print)
+        title_row.addWidget(self.print_btn)
+        root.addLayout(title_row)
 
         bar = QHBoxLayout()
         bar.addWidget(QLabel("From"))
@@ -434,7 +480,10 @@ class RecoveryHistoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        hdr = self.table.horizontalHeader()
+        for c in range(len(self._COLS) - 1):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(len(self._COLS) - 1, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._sync_btn)
         root.addWidget(self.table, 1)
 
@@ -454,14 +503,64 @@ class RecoveryHistoryDialog(QDialog):
         self.reverse_btn.setEnabled(False)
         btns.addWidget(self.reverse_btn)
         btns.addStretch(1)
-        close = QDialogButtonBox(QDialogButtonBox.Close)
-        close.rejected.connect(self.reject)
-        close.accepted.connect(self.accept)
-        close.button(QDialogButtonBox.Close).clicked.connect(self.accept)
-        btns.addWidget(close)
         root.addLayout(btns)
 
         self._reload()
+
+    def refresh(self) -> None:
+        """Re-open: bring To up to today (it may have been left open overnight)
+        and reload, so new recoveries show."""
+        today = QDate.currentDate()
+        if self.d_to.date() < today:
+            self.d_to.setDate(today)        # triggers _reload
+        else:
+            self._reload()
+
+    def _report(self) -> dict:
+        """The printable list: exactly the rows on screen (current From/To),
+        with money in and money out in separate columns, plus totals."""
+        d_from = self.d_from.date().toString("dd MMM yyyy")
+        d_to = self.d_to.date().toString("dd MMM yyyy")
+        rows = []
+        for r in self._rows:
+            out = r["_kind"] == "payout"
+            rows.append({
+                "date": r.get("date") or "",
+                "type": "Payout" if out else "Recovery",
+                "customer": r.get("customer") or "",
+                "in": None if out else (r.get("amount") or 0),
+                "out": (r.get("amount") or 0) if out else None,
+                "method": r.get("method") or "",
+                "account": r.get("account") or "",
+                "notes": r.get("notes") or "",
+            })
+        rec_total, po_total = self._totals
+        money = lambda k, lbl: {"key": k, "label": lbl, "align": "right", "money": True}
+        return {
+            "key": "recovery_history", "title": "Recovery & Payout History",
+            "subtitle": f"{d_from} to {d_to}", "orientation": "portrait",
+            "columns": [{"key": "date", "label": "Date"},
+                        {"key": "type", "label": "Type"},
+                        {"key": "customer", "label": "Customer"},
+                        money("in", "In"), money("out", "Out"),
+                        {"key": "method", "label": "Method"},
+                        {"key": "account", "label": "Account"},
+                        {"key": "notes", "label": "Note"}],
+            "rows": rows,
+            "summary": [{"label": "Recovered (in)", "value": rec_total, "money": True},
+                        {"label": "Paid out", "value": po_total, "money": True},
+                        {"label": "Net", "value": rec_total - po_total, "money": True}],
+        }
+
+    def _print(self) -> None:
+        try:
+            company = self.controller.ctx.company.get_company()
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = to_pdf(self._report(), company, os.path.join(
+                tempfile.gettempdir(), f"recovery_history_{stamp}.pdf"))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Print failed", str(exc))
 
     def _sync_btn(self) -> None:
         sel = self._selected()
@@ -525,6 +624,8 @@ class RecoveryHistoryDialog(QDialog):
         merged = ([dict(r, _kind="recovery") for r in rec_rows]
                   + [dict(r, _kind="payout") for r in po_rows])
         merged.sort(key=lambda r: r.get("date", ""), reverse=True)
+        self._rows = merged
+        self._totals = (rec_total, po_total)
 
         self.table.setRowCount(0)
         self.table.setRowCount(len(merged))
