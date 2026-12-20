@@ -32,7 +32,6 @@ from ..controllers.transfer_controller import TransferController
 from ..core.session import current_session
 from ..reports.report_exporter import to_pdf
 from ..ui.toast import show_toast
-from ..ui.widgets import FlowLayout
 
 _METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
 
@@ -140,21 +139,6 @@ class CashRecoveryView(QWidget):
         self.balance_lbl = QLabel("Select a customer to see their balance.")
         self.balance_lbl.setStyleSheet("font-size:15px; font-weight:700;")
         cl.addWidget(self.balance_lbl)
-
-        # payment method chips (like the POS)
-        chips = FlowLayout(spacing=6)
-        self._method_group = QButtonGroup(self)
-        self._method_group.setExclusive(True)
-        for m in _METHODS:
-            chip = QPushButton(m)
-            chip.setObjectName("Chip")
-            chip.setCheckable(True)
-            if m == "Cash":
-                chip.setChecked(True)
-            self._method_group.addButton(chip)
-            chips.addWidget(chip)
-        self._method_group.buttonClicked.connect(lambda _b: self._reload_accounts())
-        cl.addLayout(chips)
 
         form2 = QFormLayout()
         form2.setHorizontalSpacing(14)
@@ -286,8 +270,8 @@ class CashRecoveryView(QWidget):
 
     # -- payment accounts --------------------------------------------
     def _selected_method(self) -> str:
-        btn = self._method_group.checkedButton()
-        return btn.text() if btn else "Cash"
+        # Cash Recovery is always recorded as Cash (method buttons removed).
+        return "Cash"
 
     def _reload_accounts(self) -> None:
         m = self._selected_method()
@@ -363,8 +347,10 @@ class CashRecoveryView(QWidget):
             show_toast(self, "Payout recorded")
             self.amount.setValue(0)
             self.note.clear()
+            self.cust.clear()                 # reset for the next entry
             self._refresh_customers()
-            self._sync_customer()
+            self._sync_customer()             # clears balance line (no customer)
+            self.cust.setFocus()
             return
 
         ok, msg, pay_id = self.controller.record_payment(
@@ -377,8 +363,10 @@ class CashRecoveryView(QWidget):
         show_toast(self, "Recovery recorded")
         self.amount.setValue(0)
         self.note.clear()
+        self.cust.clear()                 # reset for the next entry
         self._refresh_customers()
-        self._sync_customer()
+        self._sync_customer()             # clears balance line (no customer)
+        self.cust.setFocus()
         # printable receipt for the customer
         rok, rmsg, path = self.controller.payment_receipt(pay_id)
         if rok:
@@ -468,6 +456,15 @@ class RecoveryHistoryPanel(QWidget):
         self.d_to.setDate(QDate.currentDate())
         self.d_to.dateChanged.connect(lambda _=None: self._reload())
         bar.addWidget(self.d_to)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Customer"))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search customer name\u2026")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(240)
+        # filter in-memory (no DB re-query) and recompute totals on each keystroke
+        self.search.textChanged.connect(lambda _=None: self._render())
+        bar.addWidget(self.search)
         bar.addStretch(1)
         self.total_lbl = QLabel("")
         self.total_lbl.setStyleSheet("font-weight:700;")
@@ -521,6 +518,7 @@ class RecoveryHistoryPanel(QWidget):
         with money in and money out in separate columns, plus totals."""
         d_from = self.d_from.date().toString("dd MMM yyyy")
         d_to = self.d_to.date().toString("dd MMM yyyy")
+        term = self.search.text().strip() if hasattr(self, "search") else ""
         rows = []
         for r in self._rows:
             out = r["_kind"] == "payout"
@@ -538,7 +536,9 @@ class RecoveryHistoryPanel(QWidget):
         money = lambda k, lbl: {"key": k, "label": lbl, "align": "right", "money": True}
         return {
             "key": "recovery_history", "title": "Recovery & Payout History",
-            "subtitle": f"{d_from} to {d_to}", "orientation": "portrait",
+            "subtitle": (f"{d_from} to {d_to}"
+                         + (f"  \u00b7  Customer: {term}" if term else "")),
+            "orientation": "portrait",
             "columns": [{"key": "date", "label": "Date"},
                         {"key": "type", "label": "Type"},
                         {"key": "customer", "label": "Customer"},
@@ -608,33 +608,50 @@ class RecoveryHistoryPanel(QWidget):
             QMessageBox.warning(self, "Could not save", msg)
 
     def _reload(self) -> None:
+        """Fetch recoveries + payouts for the date range, then render (applying
+        the current customer-name filter)."""
         d_from = self.d_from.date().toString("yyyy-MM-dd")
         d_to = self.d_to.date().toString("yyyy-MM-dd")
         try:
-            rec = self.controller.recoveries(date_from=d_from, date_to=d_to)
-            rec_rows, rec_total = rec["rows"], rec.get("sum_minor", 0)
+            rec_rows = self.controller.recoveries(date_from=d_from, date_to=d_to)["rows"]
         except Exception:
-            rec_rows, rec_total = [], 0
+            rec_rows = []
         try:
-            po = self.controller.payouts(date_from=d_from, date_to=d_to)
-            po_rows, po_total = po["rows"], po.get("sum_minor", 0)
+            po_rows = self.controller.payouts(date_from=d_from, date_to=d_to)["rows"]
         except Exception:
-            po_rows, po_total = [], 0
+            po_rows = []
         # merge both, newest first (date is "YYYY-MM-DD HH:MM", sorts lexically)
         merged = ([dict(r, _kind="recovery") for r in rec_rows]
                   + [dict(r, _kind="payout") for r in po_rows])
         merged.sort(key=lambda r: r.get("date", ""), reverse=True)
-        self._rows = merged
+        self._all_rows = merged
+        self._render()
+
+    def _render(self) -> None:
+        """Apply the customer-name filter, then populate the table and totals.
+        Totals are summed from the VISIBLE rows so In/Out/Net match the filter,
+        and Print (via _report, which reads self._rows) uses the same set."""
+        term = (self.search.text() if hasattr(self, "search") else "").strip().lower()
+        if term:
+            visible = [r for r in self._all_rows
+                       if term in (r.get("customer") or "").lower()]
+        else:
+            visible = list(self._all_rows)
+        self._rows = visible
+        rec_total = sum(int(r.get("amount") or 0)
+                        for r in visible if r["_kind"] == "recovery")
+        po_total = sum(int(r.get("amount") or 0)
+                       for r in visible if r["_kind"] == "payout")
         self._totals = (rec_total, po_total)
 
         self.table.setRowCount(0)
-        self.table.setRowCount(len(merged))
-        for r, row in enumerate(merged):
+        self.table.setRowCount(len(visible))
+        for r, row in enumerate(visible):
             kind = row["_kind"]
             is_payout = kind == "payout"
             amt = self.controller.fmt(row["amount"])
             if is_payout:
-                amt = "− " + amt   # money out
+                amt = "\u2212 " + amt   # money out
             cells = [row["date"], "Payout" if is_payout else "Recovery",
                      row["customer"], amt, row["method"],
                      row["account"], row["notes"]]
@@ -648,8 +665,8 @@ class RecoveryHistoryPanel(QWidget):
                         it.setForeground(Qt.red)
                 self.table.setItem(r, c, it)
         self.total_lbl.setText(
-            f"In: {self.controller.fmt(rec_total)}   ·   "
-            f"Out: {self.controller.fmt(po_total)}   ·   "
+            f"In: {self.controller.fmt(rec_total)}   \u00b7   "
+            f"Out: {self.controller.fmt(po_total)}   \u00b7   "
             f"Net: {self.controller.fmt(rec_total - po_total)}")
         self.reverse_btn.setEnabled(False)
         self.edit_btn.setEnabled(False)

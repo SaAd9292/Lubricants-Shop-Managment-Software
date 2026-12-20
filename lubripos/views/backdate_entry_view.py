@@ -591,20 +591,26 @@ class BackdateEntryView(QWidget):
         cid = self._resolve_customer_id()
         if cid is None:
             self.cust_balance.setText("")
+            self.cust_balance.setStyleSheet("")
             return
         try:
             bal = self.controller.customer_balance_owed(cid)
         except Exception:  # pragma: no cover - never block the form on this
             self.cust_balance.setText("")
+            self.cust_balance.setStyleSheet("")
             return
         if bal > 0:
             self.cust_balance.setText(tr("Owes: {amt}").format(
                 amt=self.controller.fmt(bal)))
+            # an outstanding (owed) balance is shown in red to draw attention
+            self.cust_balance.setStyleSheet("color:#dc2626; font-weight:700;")
         elif bal < 0:
             self.cust_balance.setText(tr("In credit: {amt}").format(
                 amt=self.controller.fmt(-bal)))
+            self.cust_balance.setStyleSheet("")
         else:
             self.cust_balance.setText(tr("Settled — owes nothing"))
+            self.cust_balance.setStyleSheet("")
 
     def _reload(self) -> None:
         """Nav hook: keep product + customer lists fresh without wiping a bill."""

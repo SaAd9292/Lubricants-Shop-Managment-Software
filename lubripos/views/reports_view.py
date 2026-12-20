@@ -215,7 +215,8 @@ class ReportsView(QWidget):
                               "the end of To. Brand/product filters are optional.")
         elif key == "product_history":
             self.hint.setText("Pick a product and a date range to see its "
-                              "stock ledger (purchases, sales, returns, adjustments).")
+                              "stock ledger (purchases, sales, returns, adjustments). "
+                              "Double-click a row to open the transaction behind it.")
         elif key == "product_list":
             self.hint.setText("Pick a brand to print just that brand's list, or All brands.")
         elif key == "purchases":
@@ -262,19 +263,26 @@ class ReportsView(QWidget):
             b.setEnabled(True)
 
     def _open_row(self, row: int, _col: int) -> None:
-        """Purchases report: open the full purchase (all items, totals) for the
-        double-clicked line. Other reports have no drill-down."""
-        if not self._report or self._report.get("key") != "purchases":
+        """Drill into the transaction behind a double-clicked row. Purchases
+        report opens the purchase; Product History opens the sale invoice,
+        purchase, or return behind each line (adjustments have nothing to open)."""
+        if not self._report:
             return
+        key = self._report.get("key")
         first = self.table.item(row, 0)
-        pid = first.data(Qt.UserRole) if first is not None else None
-        if pid is None:
+        ref = first.data(Qt.UserRole) if first is not None else None
+        if ref is None:
             return
-        # Lazy imports: avoid loading the purchases screen until needed.
+        if key == "purchases":
+            self._open_purchase(int(ref))
+        elif key == "product_history" and isinstance(ref, (tuple, list)):
+            self._open_source(ref[0], ref[1])
+
+    def _open_purchase(self, pid: int) -> None:
         from ..controllers.purchase_controller import PurchaseController
         from .purchases_view import PurchaseDetailDialog
         try:
-            data = PurchaseController(self.ctx).get(int(pid))
+            data = PurchaseController(self.ctx).get(pid)
         except Exception as exc:
             QMessageBox.warning(self, "Could not open purchase", str(exc))
             return
@@ -283,6 +291,39 @@ class ReportsView(QWidget):
                                     "That purchase no longer exists.")
             return
         PurchaseDetailDialog(data, self.controller.fmt, self.ctx).exec()
+
+    def _open_source(self, src_type, src_id) -> None:
+        """Open the record behind a Product History row by its source type."""
+        if not src_type or src_id is None:
+            return   # e.g. a manual adjustment: nothing to open
+        fmt = self.controller.fmt
+        dash = "\u2014"
+        try:
+            if src_type == "purchase":
+                self._open_purchase(int(src_id))
+            elif src_type == "sale":
+                from .sale_receipt_dialog import SaleReceiptDialog
+                SaleReceiptDialog(self.ctx, int(src_id)).exec()
+            elif src_type == "sale_return":
+                from ..controllers.sale_controller import SaleController
+                from .returns_view import ReturnDetailDialog
+                detail = SaleController(self.ctx).return_detail(int(src_id))
+                ReturnDetailDialog(detail, fmt, self).exec()
+            elif src_type == "purchase_return":
+                from ..controllers.purchase_controller import PurchaseController
+                d = PurchaseController(self.ctx).get_return(int(src_id))
+                lines = "\n".join(
+                    f"  \u2022 {it['product_name']}   \u00d7{it['qty']}   @ "
+                    f"{fmt(it['unit_cost_minor'])}   = {fmt(it['line_total_minor'])}"
+                    for it in d.get("items", []))
+                QMessageBox.information(
+                    self, f"Return to {d.get('supplier_name') or dash}",
+                    f"Date: {(d.get('return_date') or '')[:16]}\n"
+                    f"Supplier: {d.get('supplier_name') or dash}\n"
+                    f"Note: {d.get('notes') or dash}\n\nItems:\n{lines}\n\n"
+                    f"Total: {fmt(d.get('total_minor') or 0)}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open", str(exc))
 
     def _show_only(self, widget) -> None:
         """Show one render surface (table / dayclose / sections) and hide the
@@ -323,6 +364,8 @@ class ReportsView(QWidget):
                 item = QTableWidgetItem(text)
                 if c == 0 and row.get("purchase_id") is not None:
                     item.setData(Qt.UserRole, row["purchase_id"])
+                elif c == 0 and row.get("src_type"):
+                    item.setData(Qt.UserRole, (row["src_type"], row["src_id"]))
                 if col.get("align") == "right":
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, item)

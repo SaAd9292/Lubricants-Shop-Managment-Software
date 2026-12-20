@@ -61,7 +61,7 @@ EXPECTED = [
     ("day_close_widget.py", "DayCloseWidget",
      ["render", "_add_section", "_fill_table"]),
     ("expenses_view.py", "ExpensesView",
-     ["_build_ui", "_record", "_open_history", "_load_categories", "_add_category",
+     ["_build_ui", "_record", "_open_history", "_load_categories",
       "eventFilter"]),
     ("expenses_view.py", "ExpenseHistoryDialog",
      ["_reload", "_populate", "_edit_selected", "_delete_selected", "_sync_btns"]),

@@ -17,7 +17,7 @@ from PySide6.QtCore import QDate, QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDateEdit,
     QDialog, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidgetItem,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -79,19 +79,10 @@ class ExpensesView(QWidget):
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(10)
 
-        # category + inline "add" (so a new category doesn't need the Settings trip)
+        # Categories are created in Settings > Expense Categories (admin only),
+        # so the entry form only picks from the existing list.
         self.category = QComboBox()
-        cat_row = QWidget()
-        crl = QHBoxLayout(cat_row)
-        crl.setContentsMargins(0, 0, 0, 0)
-        crl.addWidget(self.category, 1)
-        add_cat = QPushButton("+")
-        add_cat.setObjectName("Secondary")
-        add_cat.setFixedWidth(36)
-        add_cat.setToolTip("Add a new expense category")
-        add_cat.clicked.connect(self._add_category)
-        crl.addWidget(add_cat)
-        form.addRow("Category", cat_row)
+        form.addRow("Category", self.category)
 
         sym, _ = self.controller.currency()
         self.amount = QDoubleSpinBox()
@@ -172,16 +163,6 @@ class ExpensesView(QWidget):
             i = self.category.findText(cur)
             if i >= 0:
                 self.category.setCurrentIndex(i)
-
-    def _add_category(self) -> None:
-        name, ok = QInputDialog.getText(self, "Add category", "Category name:")
-        if ok and name.strip():
-            success, msg, _ = self.controller.add_category(name.strip())
-            if success:
-                self._load_categories()
-                self.category.setCurrentText(name.strip())
-            else:
-                QMessageBox.warning(self, "Error", msg)
 
     # -- keyboard flow ------------------------------------------------
     def eventFilter(self, obj, event):

@@ -71,14 +71,26 @@ def _content_col_widths(cols, rows, avail, symbol, mu, font_size=8):
     if total_min >= avail:
         if any(is_text) and num_min < avail and text_min > 0:
             room = avail - num_min
-            return [m if not t else max(room * m / text_min, 6 * char_w)
-                    for m, t in zip(mins, is_text)]
-        return [avail * m / total_min for m in mins]
-    extra = avail - total_min
-    text_weight = text_min or total_min
-    any_text = any(is_text)
-    return [m + (extra * m / text_weight if (t or not any_text) else 0)
-            for m, t in zip(mins, is_text)]
+            widths = [m if not t else max(room * m / text_min, 6 * char_w)
+                      for m, t in zip(mins, is_text)]
+        else:
+            widths = [avail * m / total_min for m in mins]
+    else:
+        extra = avail - total_min
+        text_weight = text_min or total_min
+        any_text = any(is_text)
+        widths = [m + (extra * m / text_weight if (t or not any_text) else 0)
+                  for m, t in zip(mins, is_text)]
+    # Final safety clamp: the floors / per-column minimums above can push the
+    # total past the printable width, which makes ReportLab run the right-most
+    # column (e.g. "Value") off the page edge so its amounts are clipped. If that
+    # happens, scale every column down proportionally so the whole row fits the
+    # page. Worst case a tight numeric cell wraps to a second line, but no column
+    # is ever cut off. (Use Landscape for very wide reports to avoid wrapping.)
+    total = sum(widths)
+    if total > avail:
+        widths = [w * avail / total for w in widths]
+    return widths
 
 
 def _box_style():
