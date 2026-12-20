@@ -238,13 +238,14 @@ class NewPurchaseDialog(QDialog):
         self.table.installEventFilter(self)
         root.addWidget(self.table)
 
-        # ---- totals: Subtotal, then Bill discount | Advance tax side by side,
-        #      Grand total, and Amount paid now (compact grid) ----
+        # ---- totals: Subtotal, then Bill discount | Advance tax | Amount paid
+        #      now all on one row, with Grand total below (compact grid) ----
         totals = QGridLayout()
         totals.setHorizontalSpacing(16)
         totals.setVerticalSpacing(10)
         totals.setColumnStretch(1, 1)
         totals.setColumnStretch(3, 1)
+        totals.setColumnStretch(5, 1)
         self.subtotal_lbl = QLabel(self.controller.fmt(0))
         totals.addWidget(QLabel("Subtotal"), 0, 0)
         totals.addWidget(self.subtotal_lbl, 0, 1)
@@ -286,16 +287,15 @@ class NewPurchaseDialog(QDialog):
         self.paid.setPrefix(f"{self._symbol} ")
         self.paid.valueChanged.connect(self._update_credit)
         self.paid.setToolTip("How much you pay the supplier now. 0 = fully on credit.")
-        totals.addWidget(QLabel("Amount paid now"), 3, 0)
-        totals.addWidget(self.paid, 3, 1)
+        totals.addWidget(QLabel("Amount paid now"), 1, 4)
+        totals.addWidget(self.paid, 1, 5)
         self.credit_lbl = QLabel("")
         self.credit_lbl.setObjectName("Muted")
-        totals.addWidget(self.credit_lbl, 4, 1, 1, 3)
+        totals.addWidget(self.credit_lbl, 3, 1, 1, 5)
         root.addLayout(totals)
 
-        # ---- dialog actions ----
-        actions = QHBoxLayout()
-        actions.addStretch(1)
+        # ---- dialog actions: sit on the Grand total row, right-aligned, so they
+        #      stay in view instead of dropping below the fold ----
         cancel = QPushButton("Cancel")
         cancel.setObjectName("Secondary")
         cancel.setAutoDefault(False); cancel.setDefault(False)
@@ -303,9 +303,13 @@ class NewPurchaseDialog(QDialog):
         save = QPushButton("Save purchase")
         save.setAutoDefault(False); save.setDefault(False)   # Enter must not save
         save.clicked.connect(self._save)
+        actions_wrap = QWidget()
+        actions = QHBoxLayout(actions_wrap)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.addStretch(1)
         actions.addWidget(cancel)
         actions.addWidget(save)
-        root.addLayout(actions)
+        totals.addWidget(actions_wrap, 2, 2, 1, 4)
 
         # Footer Enter chain: Bill discount -> Advance tax -> Amount paid now, and
         # Enter on the last field (Amount paid) saves the purchase. Tagged on the
@@ -535,6 +539,11 @@ class NewPurchaseDialog(QDialog):
 
     def _update_credit(self) -> None:
         paid_minor = money.to_minor(self.paid.value(), self._minor_units)
+        # No bill yet (no items / grand total 0): nothing to say about payment,
+        # so don't show a credit or "exceeds the total" message.
+        if self._grand_minor <= 0:
+            self.credit_lbl.setText("")
+            return
         credit = self._grand_minor - paid_minor
         if credit > 0:
             self.credit_lbl.setText("On credit (payable to supplier):  "

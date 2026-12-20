@@ -821,7 +821,8 @@ class ReportService:
             moves.append({"ts": r["ts"], "type": "Purchase",
                           "ref": r["ref"] or f"PUR-{r['pid']}", "party": r["party"],
                           "qty_in": r["qty"], "qty_out": None, "rate": r["rate"],
-                          "disc": r["disc"], "amount": r["amount"]})
+                          "disc": r["disc"], "amount": r["amount"],
+                          "src_type": "purchase", "src_id": r["pid"]})
 
         for r in self.db.query(
                 """SELECT pr.return_date AS ts, pr.id AS rid, COALESCE(s.name,'') AS party,
@@ -835,10 +836,11 @@ class ReportService:
             moves.append({"ts": r["ts"], "type": "Purchase return",
                           "ref": f"PRET-{r['rid']}", "party": r["party"],
                           "qty_in": None, "qty_out": r["qty"], "rate": r["rate"],
-                          "disc": 0, "amount": r["amount"]})
+                          "disc": 0, "amount": r["amount"],
+                          "src_type": "purchase_return", "src_id": r["rid"]})
 
         for r in self.db.query(
-                """SELECT s.sale_date AS ts, s.invoice_no AS ref,
+                """SELECT s.sale_date AS ts, s.id AS sid, s.invoice_no AS ref,
                       COALESCE(s.customer_name,'') AS party, si.qty AS qty,
                       si.unit_price_minor AS rate, si.discount_minor AS disc,
                       si.line_total_minor AS amount
@@ -848,7 +850,8 @@ class ReportService:
                 (product_id, lo, top)):
             moves.append({"ts": r["ts"], "type": "Sale", "ref": r["ref"],
                           "party": r["party"], "qty_in": None, "qty_out": r["qty"],
-                          "rate": r["rate"], "disc": r["disc"], "amount": r["amount"]})
+                          "rate": r["rate"], "disc": r["disc"], "amount": r["amount"],
+                          "src_type": "sale", "src_id": r["sid"]})
 
         for r in self.db.query(
                 """SELECT sr.return_date AS ts, sr.id AS rid, s.invoice_no AS inv,
@@ -862,7 +865,8 @@ class ReportService:
             ref = f"RET-{r['rid']}" + (f" ({r['inv']})" if r["inv"] else "")
             moves.append({"ts": r["ts"], "type": "Sale return", "ref": ref,
                           "party": r["party"], "qty_in": r["qty"], "qty_out": None,
-                          "rate": r["rate"], "disc": 0, "amount": r["amount"]})
+                          "rate": r["rate"], "disc": 0, "amount": r["amount"],
+                          "src_type": "sale_return", "src_id": r["rid"]})
 
         # manual stock changes live only in the audit log: stock-take
         # adjustments (ADJUST_STOCK) and stock edited on the product form (UPDATE
@@ -879,7 +883,8 @@ class ReportService:
             moves.append({"ts": r["ts"], "type": "Adjustment", "ref": "",
                           "party": note, "qty_in": delta if delta > 0 else None,
                           "qty_out": -delta if delta < 0 else None,
-                          "rate": None, "disc": None, "amount": None})
+                          "rate": None, "disc": None, "amount": None,
+                          "src_type": None, "src_id": None})
 
         moves.sort(key=lambda m: ((m["ts"] or ""), self._PH_ORDER[m["type"]]))
         return moves

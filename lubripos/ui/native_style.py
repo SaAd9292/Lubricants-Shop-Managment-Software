@@ -42,10 +42,16 @@ _QSS_TEMPLATE = """
 #@@SCOPE@@ QComboBox::down-arrow, #@@SCOPE@@ QDateEdit::down-arrow {
     image: url("@@DOWN@@"); width: 10px; height: 6px; border: none;
 }
+/* combobox-popup: 0 makes the dropdown a plain, self-sizing list instead of a
+   scrollable viewport. Without it, a stylesheet'd QComboBox mis-sizes the popup
+   and shows a scroll arrow even with only 1-2 items (e.g. "Credit to customer
+   account" getting clipped under an arrow). */
+#@@SCOPE@@ QComboBox { combobox-popup: 0; }
 #@@SCOPE@@ QComboBox QAbstractItemView {
     background: #ffffff; color: #1e1e1e; border: 1px solid #a8a8a8;
     selection-background-color: #cfe3ff; selection-color: #000000;
 }
+#@@SCOPE@@ QComboBox QAbstractItemView::item { min-height: 24px; padding: 2px 8px; }
 #@@SCOPE@@ QSpinBox { padding: 0 0 0 6px; }
 #@@SCOPE@@ QSpinBox::up-button, #@@SCOPE@@ QSpinBox::down-button {
     subcontrol-origin: padding; width: 18px; border: none;

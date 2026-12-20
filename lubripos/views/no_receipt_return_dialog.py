@@ -34,9 +34,6 @@ HINT_H = 16          # small muted hint line under a field
 # (display label, stored method value)
 REFUND_METHODS = [
     ("Cash", "Cash"),
-    ("Bank / transfer", "Bank"),
-    ("EasyPaisa", "EasyPaisa"),
-    ("JazzCash", "JazzCash"),
     ("Credit to customer account", "Ledger"),
 ]
 

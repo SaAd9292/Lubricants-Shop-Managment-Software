@@ -252,6 +252,19 @@ class CustomersView(QWidget):
             QMessageBox.information(self, "Nothing to export",
                                     "No customers match the current filters.")
             return
+        # For BOTH print (pdf) and Excel export, drop fully-settled customers
+        # whose balance is exactly 0 -- the report is used to track/chase
+        # outstanding balances, so zero rows are just noise. Customers who owe
+        # (positive) and who are in credit (negative) are kept. The on-screen
+        # list still shows everyone.
+        customers = [c for c in customers
+                     if int(c.get("balance_owed") or 0) != 0]
+        if not customers:
+            QMessageBox.information(
+                self, "Nothing to export",
+                "All matching customers have a zero balance, "
+                "so there is nothing to export.")
+            return
         columns = [
             {"key": "num", "label": "#", "align": "right"},
             {"key": "name", "label": "Name"},

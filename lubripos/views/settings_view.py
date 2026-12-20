@@ -16,12 +16,14 @@ from pathlib import Path
 from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox,
+    QPlainTextEdit,
     QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
 from ..app_context import AppContext
+from ..controllers.expense_controller import ExpenseController
 from ..core import money
 from ..core.session import current_session
 from ..ui.toast import show_toast
@@ -33,6 +35,7 @@ class SettingsView(QWidget):
     def __init__(self, ctx: AppContext, on_saved=None, on_check_updates=None) -> None:
         super().__init__()
         self.ctx = ctx
+        self._exp_ctl = ExpenseController(ctx)
         self._on_saved = on_saved
         self._on_check_updates = on_check_updates
         self._build_ui()
@@ -199,6 +202,36 @@ class SettingsView(QWidget):
         pay_lay.addStretch(1)
         self.tabs.addTab(self._scrolled(pay), "Payment Accounts")
 
+        # ---- Expense Categories tab (admin-only, like the rest of Settings) ----
+        ec = QWidget()
+        ec_lay = QVBoxLayout(ec)
+        ec_hint = QLabel(
+            "Expense categories used on the Expenses screen. New categories are "
+            "added here only; the Expenses screen just picks from this list. "
+            "Existing categories are kept.")
+        ec_hint.setWordWrap(True)
+        ec_hint.setObjectName("Muted")
+        ec_lay.addWidget(ec_hint)
+
+        self.exp_cat_list = QListWidget()
+        self.exp_cat_list.setMaximumWidth(360)
+        ec_lay.addWidget(self.exp_cat_list)
+
+        ec_add = QHBoxLayout()
+        self.new_exp_cat = QLineEdit()
+        self.new_exp_cat.setPlaceholderText("New category name\u2026")
+        self.new_exp_cat.setMaximumWidth(260)
+        self.new_exp_cat.returnPressed.connect(self._add_expense_category)
+        ec_add_btn = QPushButton("Add category")
+        ec_add_btn.setObjectName("Secondary")
+        ec_add_btn.clicked.connect(self._add_expense_category)
+        ec_add.addWidget(self.new_exp_cat)
+        ec_add.addWidget(ec_add_btn)
+        ec_add.addStretch(1)
+        ec_lay.addLayout(ec_add)
+        ec_lay.addStretch(1)
+        self.tabs.addTab(self._scrolled(ec), "Expense Categories")
+
         # ---- Updates tab (admin-only screen) ----
         upd = QWidget()
         upd_lay = QVBoxLayout(upd)
@@ -302,6 +335,8 @@ class SettingsView(QWidget):
         self.tax_rate.setValue((t.get("tax_rate_bps", 0)) / 100.0)
         self.tax_inclusive.setChecked(bool(t.get("tax_inclusive", 0)))
 
+        self._reload_expense_categories()
+
     def _save(self) -> None:
         if not self.shop_name.text().strip():
             QMessageBox.warning(self, "Required", "Shop name cannot be empty.")
@@ -381,6 +416,27 @@ class SettingsView(QWidget):
 
     def _manage_payment_accounts(self) -> None:
         PaymentAccountsDialog(self.ctx, self).exec()
+
+    # -- expense categories -------------------------------------------
+    def _reload_expense_categories(self) -> None:
+        self.exp_cat_list.clear()
+        try:
+            for c in self._exp_ctl.categories():
+                self.exp_cat_list.addItem(c["name"])
+        except Exception:
+            pass
+
+    def _add_expense_category(self) -> None:
+        name = self.new_exp_cat.text().strip()
+        if not name:
+            return
+        ok, msg, _ = self._exp_ctl.add_category(name)
+        if ok:
+            self.new_exp_cat.clear()
+            self._reload_expense_categories()
+            show_toast(self, "Category added")
+        else:
+            QMessageBox.warning(self, "Could not add category", msg)
 
     # -- danger zone --------------------------------------------------
     def _flush(self) -> None:

@@ -9,6 +9,7 @@ Gated by the 'Void / reverse a sale' privilege.
 """
 from __future__ import annotations
 
+import html
 import time
 
 from PySide6.QtCore import Qt, QDate, QEvent
@@ -153,8 +154,7 @@ class ReturnsView(QWidget):
         footer.addSpacing(12)
         footer.addWidget(QLabel("Refund via"))
         self.refund_method = QComboBox()
-        for label, value in (("Cash", "Cash"), ("Bank / transfer", "Bank"),
-                             ("EasyPaisa", "EasyPaisa"), ("JazzCash", "JazzCash"),
+        for label, value in (("Cash", "Cash"),
                              ("Credit to customer account", "Ledger")):
             self.refund_method.addItem(label, value)
         self.refund_method.setToolTip("How the refund is paid: cash out of the "
@@ -228,7 +228,7 @@ class ReturnsView(QWidget):
         hist_head.addWidget(self.reverse_btn)
         root.addLayout(hist_head)
 
-        HCOLS = ["Date", "Invoice / Type", "Items", "Refund", "Method", "By"]
+        HCOLS = ["Date", "Invoice / Type", "Customer", "Items", "Refund", "Method", "By"]
         self.history = QTableWidget(0, len(HCOLS))
         self.history.setHorizontalHeaderLabels(HCOLS)
         self.history.verticalHeader().setVisible(False)
@@ -419,13 +419,13 @@ class ReturnsView(QWidget):
         for r, row in enumerate(rows):
             kind = row["invoice"] or "(no receipt)"
             summary = f"{row['units']} item(s)"
-            cells = [row["date"], kind, summary,
+            cells = [row["date"], kind, row.get("customer_name") or "—", summary,
                      self.controller.fmt(row["refund"]), row["method"], row["by_name"]]
             for c, val in enumerate(cells):
                 it = QTableWidgetItem(str(val))
                 if c == 0:
                     it.setData(Qt.UserRole, row["id"])
-                if c in (2, 3):
+                if c in (3, 4):
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.history.setItem(r, c, it)
         self._sync_hist_btns()
@@ -563,12 +563,15 @@ class ReturnDetailDialog(QDialog):
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
-        inv = detail.get("invoice") or "No receipt"
+        inv = html.escape(detail.get("invoice") or "No receipt")
+        cust = html.escape(detail.get("customer_name") or "Walk-in / not linked")
+        note = html.escape(detail.get("notes") or "—")
         meta = QLabel(
-            f"<b>Date:</b> {detail.get('date', '')}<br>"
+            f"<b>Date:</b> {html.escape(str(detail.get('date', '')))}<br>"
             f"<b>Invoice:</b> {inv}<br>"
-            f"<b>Refund via:</b> {detail.get('method', 'Cash')}<br>"
-            f"<b>Note:</b> {detail.get('notes') or '—'}")
+            f"<b>Customer:</b> {cust}<br>"
+            f"<b>Refund via:</b> {html.escape(str(detail.get('method', 'Cash')))}<br>"
+            f"<b>Note:</b> {note}")
         meta.setTextFormat(Qt.RichText)
         root.addWidget(meta)
 

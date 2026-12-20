@@ -392,6 +392,7 @@ class SaleService:
             "s.invoice_no AS invoice, r.refund_minor AS refund, "
             "COALESCE(r.method,'Cash') AS method, "
             "COALESCE(u.full_name, u.username, '-') AS by_name, "
+            "COALESCE((SELECT c.name FROM customers c WHERE c.id = s.customer_id), (SELECT c2.name FROM customers c2 JOIN customer_payments cp ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name, "
             "(SELECT COUNT(*) FROM sale_return_items ri WHERE ri.return_id = r.id) AS lines, "
             "(SELECT COALESCE(SUM(ri.qty),0) FROM sale_return_items ri "
             " WHERE ri.return_id = r.id) AS units "
@@ -410,7 +411,8 @@ class SaleService:
             "SELECT r.id, r.return_date AS return_date_full, "
             "substr(r.return_date,1,16) AS date, s.invoice_no AS invoice, "
             "r.refund_minor AS refund, COALESCE(r.method,'Cash') AS method, "
-            "COALESCE(r.notes,'') AS notes "
+            "COALESCE(r.notes,'') AS notes, "
+            "COALESCE((SELECT c.name FROM customers c WHERE c.id = s.customer_id), (SELECT c2.name FROM customers c2 JOIN customer_payments cp ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name "
             "FROM sale_returns r LEFT JOIN sales s ON s.id = r.sale_id WHERE r.id = ?",
             (return_id,))
         if not head:
