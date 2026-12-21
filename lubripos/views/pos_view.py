@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QTimer, QEvent, QStringListModel
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox,
-    QComboBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame,
+    QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
