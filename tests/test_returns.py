@@ -141,6 +141,68 @@ def main() -> int:
     check(after_bank == after_cash, "a BANK refund does NOT touch the till")
 
 
+    print("\n[returns #1] refund is NET of the sale's discounts, not list price")
+    pidd = ps.create({"name": "Filter", "sale_price_minor": 10000,
+                      "purchase_price_minor": 6000, "stock_qty": 20})
+    # per-line discount: 4 @ 10000 less Rs 80 line discount -> line total 32000
+    sd1 = ss.create_sale(items=[{"product_id": pidd, "qty": 4, "discount_minor": 8000}],
+                         cashier_id=1, cashier_name="S", payment_method="Cash")
+    itd1 = ss.get_sale(sd1["id"])["items"][0]["id"]
+    rd1 = ss.create_return(sd1["id"], [{"sale_item_id": itd1, "qty": 2}])
+    # net paid = 32000/4 = 8000/unit; 2 units -> 16000 (NOT the old 2x10000=20000)
+    check(rd1["refund_minor"] == 16000, "line-discounted return refunds net (16000, not 20000)")
+    # bill-level discount: 4 @ 10000, Rs 40 off the whole bill -> net 36000 of 40000
+    sd2 = ss.create_sale(items=[{"product_id": pidd, "qty": 4}], discount_minor=4000,
+                         cashier_id=1, cashier_name="S", payment_method="Cash")
+    itd2 = ss.get_sale(sd2["id"])["items"][0]["id"]
+    rd2 = ss.create_return(sd2["id"], [{"sale_item_id": itd2, "qty": 2}])
+    # 40000 * 36000/40000 * 2/4 = 18000
+    check(rd2["refund_minor"] == 18000, "bill-discounted return refunds net (18000, not 20000)")
+    # a FULL return of a discounted sale nets profit back to 0 in the report
+    sd3 = ss.create_sale(items=[{"product_id": pidd, "qty": 2, "discount_minor": 4000}],
+                         cashier_id=1, cashier_name="S", payment_method="Cash",
+                         sale_date="2026-07-10 10:00:00")
+    itd3 = ss.get_sale(sd3["id"])["items"][0]["id"]
+    ss.create_return(sd3["id"], [{"sale_item_id": itd3, "qty": 2}], return_date="2026-07-10")
+    pj = {s["label"]: s["value"] for s in ReportService(ctx.db).profit("2026-07-10", "2026-07-10")["summary"]}
+    check(pj["Net profit (after returns)"] == 0, "full return of a discounted sale -> net profit 0")
+
+    print("\n[dashboard #2] sales & profit are net of returns")
+    from lubripos.services.dashboard_service import DashboardService
+    dds = DashboardService(ctx.db)
+    pidx = ps.create({"name": "Wiper", "sale_price_minor": 10000,
+                      "purchase_price_minor": 6000, "stock_qty": 20})
+    base = dds.summary(today, today)   # other today-dated activity already exists
+    sdx = ss.create_sale(items=[{"product_id": pidx, "qty": 5}], cashier_id=1,
+                         cashier_name="S", payment_method="Cash")
+    itx = ss.get_sale(sdx["id"])["items"][0]["id"]
+    ss.create_return(sdx["id"], [{"sale_item_id": itx, "qty": 2}])
+    s = dds.summary(today, today)
+    # this sale+return adds: net sales 50000-20000=30000; net profit
+    # (5x4000) - (2x4000) = 12000. Assert the DELTA so other test data doesn't skew it.
+    check(s["today_sales_minor"] - base["today_sales_minor"] == 30000,
+          "dashboard sales net of returns (+30000)")
+    check(s["today_profit_minor"] - base["today_profit_minor"] == 12000,
+          "dashboard profit net of returned margin (+12000)")
+
+    print("\n[returns #3] editing a refund across the cash<->ledger boundary is refused")
+    cs2 = CustomerService(ctx.db, ctx.audit)
+    lc = cs2.create({"name": "Ledger Guard"}); lcid = lc["id"] if isinstance(lc, dict) else lc
+    pidl = ps.create({"name": "Belt", "sale_price_minor": 5000,
+                      "purchase_price_minor": 3000, "stock_qty": 10})
+    sl = ss.create_sale(items=[{"product_id": pidl, "qty": 2}], cashier_id=1,
+                        cashier_name="S", payment_method="Cash")
+    itl = ss.get_sale(sl["id"])["items"][0]["id"]
+    lret = ss.create_return(sl["id"], [{"sale_item_id": itl, "qty": 1}],
+                            credit_customer_id=lcid)  # a Ledger refund
+    try:
+        ss.update_return(lret["return_id"], method="Cash")
+        check(False, "cross-boundary method edit should raise")
+    except ValidationError:
+        check(True, "cannot flip a Ledger refund to Cash via edit")
+    ss.update_return(lret["return_id"], notes="typo fixed")  # same-side edit still works
+    check(ss.return_detail(lret["return_id"])["method"] == "Ledger", "Ledger method preserved on a note-only edit")
+
     print("\n[future-date guard] entry rejected")
     from datetime import date as _date, timedelta as _td
     _fut = (_date.today() + _td(days=100)).isoformat()

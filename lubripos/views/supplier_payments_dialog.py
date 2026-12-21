@@ -26,7 +26,8 @@ from ..core.session import current_session
 from ..reports.report_exporter import to_pdf, to_xlsx
 
 _COLS = ["Date", "Supplier", "Amount", "Method", "Note"]
-_METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
+# Supplier payments are Cash-only now; this list is just the edit-dialog picker.
+_METHODS = ["Cash"]
 
 
 class SupplierPaymentsDialog(QDialog):
@@ -276,8 +277,13 @@ class SupplierPaymentEditDialog(QDialog):
         form.addRow("Amount", self.amount)
 
         self.method = QComboBox()
-        self.method.addItems(_METHODS)
-        mi = self.method.findText(detail.get("method") or "Cash")
+        # Cash-only going forward. Keep a legacy non-cash method that is already on
+        # THIS record selectable, so editing an old Bank/EasyPaisa/JazzCash row
+        # doesn't silently flip it to Cash; new picks are limited to _METHODS.
+        _cur = detail.get("method") or "Cash"
+        _opts = list(_METHODS) + ([_cur] if _cur not in _METHODS else [])
+        self.method.addItems(_opts)
+        mi = self.method.findText(_cur)
         self.method.setCurrentIndex(mi if mi >= 0 else 0)
         form.addRow("Method", self.method)
 

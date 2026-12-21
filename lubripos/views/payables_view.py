@@ -26,7 +26,9 @@ from ..core.session import current_session
 from ..controllers.payable_controller import PayableController
 from ..ui.widgets import DataTable, resize_within_screen
 
-_METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
+# Supplier payments come out of the single cash till. Bank/EasyPaisa/JazzCash
+# removed as options (cash-only shop).
+_METHODS = ["Cash"]
 # label, key, right-aligned?
 COLUMNS = [("Supplier", "name", False), ("Phone", "phone", False),
            ("Purchased", "purchased", True), ("Paid", "paid", True),

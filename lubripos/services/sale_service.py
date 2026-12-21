@@ -247,6 +247,16 @@ class SaleService:
             by_id = {r["id"]: r for r in conn.execute(
                 "SELECT * FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall()}
 
+            # Refund the NET the customer actually paid for the returned units,
+            # not the gross list price. unit_price_minor is pre-discount, so a
+            # naive qty*unit_price over-refunds any discounted line. Instead scale
+            # the line's net total (already net of its per-line discount) by the
+            # bill-level discount share (net/subtotal), per unit. Integer half-up,
+            # no float drift. (Exclusive add-on tax is not refunded; inclusive-tax
+            # prices are already inside subtotal, so they are.)
+            subtotal = int(sale["subtotal_minor"] or 0)
+            bill_disc = int(sale["discount_minor"] or 0)
+            net = max(0, subtotal - bill_disc)
             picked = []
             refund = 0
             for ln in lines:
@@ -261,8 +271,14 @@ class SaleService:
                     raise ValidationError(
                         f"Cannot return {qty} of '{item['product_name']}': "
                         f"only {remaining} still returnable.")
-                picked.append((item, qty))
-                refund += qty * item["unit_price_minor"]
+                if subtotal > 0:
+                    numer = int(item["line_total_minor"]) * net * qty
+                    denom = subtotal * int(item["qty"])
+                    line_refund = (numer + denom // 2) // denom   # half-up
+                else:
+                    line_refund = 0
+                picked.append((item, qty, line_refund))
+                refund += line_refund
             if not picked:
                 raise ValidationError("Select at least one quantity to return.")
 
@@ -287,14 +303,17 @@ class SaleService:
                     (credit_customer_id, sale_id, refund, "Return credit",
                      f"Return credit for {sale['invoice_no']}", rdate, user_id,
                      return_id))
-            for item, qty in picked:
+            for item, qty, line_refund in picked:
+                # unit_price_minor here is the per-unit NET refund (average), kept
+                # for display; line_total_minor carries the exact refund and is the
+                # figure cash-in-hand and the profit report consume.
+                unit_refund = (line_refund + qty // 2) // qty if qty else 0
                 conn.execute(
                     "INSERT INTO sale_return_items (return_id, sale_item_id, product_id, "
                     "product_name, qty, unit_price_minor, unit_cost_minor, line_total_minor) "
                     "VALUES (?,?,?,?,?,?,?,?)",
                     (return_id, item["id"], item["product_id"], item["product_name"], qty,
-                     item["unit_price_minor"], item["unit_cost_minor"],
-                     qty * item["unit_price_minor"]))
+                     unit_refund, item["unit_cost_minor"], line_refund))
                 conn.execute(
                     "UPDATE sale_items SET returned_qty = returned_qty + ? WHERE id = ?",
                     (qty, item["id"]))
@@ -358,7 +377,7 @@ class SaleService:
                     (credit_customer_id, refund, "Return credit",
                      "Return credit (no receipt)", rdate, user_id, return_id))
             for pid, name, qty, line_refund, cost in picked:
-                unit_refund = line_refund // qty if qty else 0
+                unit_refund = (line_refund + qty // 2) // qty if qty else 0  # half-up
                 conn.execute(
                     "INSERT INTO sale_return_items (return_id, sale_item_id, "
                     "product_id, product_name, qty, unit_price_minor, "
@@ -437,6 +456,15 @@ class SaleService:
         new_date = row["return_date"] if return_date is None \
             else _norm_return_date(return_date)
         new_method = row["method"] if method is None else ((method or "").strip() or None)
+        # Switching a refund between a cash-type method and 'Ledger' (credited to a
+        # customer's account) requires creating/removing the customer-credit ledger
+        # row; editing the method here does NOT do that. Refuse the cross-boundary
+        # change and have the operator reverse + re-enter (same rule as quantities).
+        if (row["method"] == "Ledger") != (new_method == "Ledger"):
+            raise ValidationError(
+                "Can't switch a refund between cash and customer-account credit "
+                "here \u2014 reverse this return and record it again with the right "
+                "method, so the customer's balance stays correct.")
         new_notes = row["notes"] if notes is None else ((notes or "").strip() or None)
         self.db.execute(
             "UPDATE sale_returns SET return_date=?, method=?, notes=? WHERE id=?",

@@ -20,7 +20,12 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-_RETURN_METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
+# Edit-return dialog only. Cash, or a credit to the customer's account (Ledger).
+# Bank/EasyPaisa/JazzCash were removed: this shop runs a single cash till and a
+# non-cash refund here left no ledger entry (money neither in the till nor in an
+# account), overstating recorded cash. New returns already use this safe set.
+_RETURN_METHODS = ["Cash", "Credit to customer account"]
+_LEDGER_LABEL = "Credit to customer account"
 
 from ..app_context import AppContext
 from ..controllers.sale_controller import SaleController
@@ -532,6 +537,8 @@ class ReturnEditDialog(QDialog):
         self.method = QComboBox()
         self.method.addItems(_RETURN_METHODS)
         cur = (detail.get("method") or "Cash")
+        if cur == "Ledger":
+            cur = _LEDGER_LABEL
         i = self.method.findText(cur)
         self.method.setCurrentIndex(i if i >= 0 else 0)
         form.addRow("Refund via", self.method)
@@ -546,8 +553,11 @@ class ReturnEditDialog(QDialog):
         form.addRow(buttons)
 
     def values(self) -> dict:
+        method = self.method.currentText()
+        if method == _LEDGER_LABEL:
+            method = "Ledger"   # store the internal method name
         return {"date": self.date.date().toString("yyyy-MM-dd"),
-                "method": self.method.currentText(),
+                "method": method,
                 "notes": self.note.text().strip()}
 
 

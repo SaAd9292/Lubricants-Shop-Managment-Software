@@ -44,9 +44,6 @@ HINT_H = 16           # small muted hint line under a field
 # (display label, stored payment_method value)
 PAYMENT_METHODS = [
     ("Cash", "Cash"),
-    ("Bank / transfer", "Bank"),
-    ("EasyPaisa", "EasyPaisa"),
-    ("JazzCash", "JazzCash"),
     ("Credit / Udhaar", "Debt"),
 ]
 
@@ -206,7 +203,7 @@ class BackdateEntryView(QWidget):
         self.paid_now.setPrefix(f"{_sym} ")
         self.paid_now.setFixedSize(LEFT_W - 130, ROW_H)
         self.paid_method = QComboBox()
-        for _m in ("Cash", "Bank", "EasyPaisa", "JazzCash"):
+        for _m in ("Cash",):
             self.paid_method.addItem(_m, _m)
         self.paid_method.setFixedSize(122, ROW_H)
         _paid_wrap = QWidget()

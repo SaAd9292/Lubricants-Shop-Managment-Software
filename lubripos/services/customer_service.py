@@ -48,6 +48,34 @@ def _norm_phone(phone: str | None) -> str:
     return re.sub(r"\D", "", phone or "")
 
 
+def _balance_owed_sql(opening: str, cid: str) -> str:
+    """SINGLE source of truth for a customer's current balance owed, as a SQL
+    scalar expression. Every read (the list, the list totals, balance_owed and
+    the ledger) MUST derive its balance from this so they can never drift apart.
+
+      balance = opening debt
+              + unpaid 'Debt' (udhaar) sales      -> they owe more
+              + payouts (cash we handed back)      -> they owe more
+              - repayments / return credits        -> they owe less
+
+    `opening` is the SQL for the opening-balance column and `cid` the SQL that
+    identifies the customer in a correlated sub-query. Both are INTERNAL,
+    hard-coded SQL fragments (never user input), so interpolating them here is
+    not an injection surface. Used with ('c.opening_debt_minor', 'c.id') inside
+    the list join, and with bound '?' placeholders in balance_owed().
+    """
+    return (
+        f"({opening} "
+        f"+ COALESCE((SELECT SUM(grand_total_minor) FROM sales "
+        f"WHERE customer_id = {cid} AND status='completed' "
+        f"AND payment_method='Debt'),0) "
+        f"+ COALESCE((SELECT SUM(amount_minor) FROM customer_payouts "
+        f"WHERE customer_id = {cid}),0) "
+        f"- COALESCE((SELECT SUM(amount_minor) FROM customer_payments "
+        f"WHERE customer_id = {cid}),0))"
+    )
+
+
 class CustomerService:
     def __init__(self, db: Database, audit: AuditService | None = None) -> None:
         self.db = db
@@ -151,13 +179,7 @@ class CustomerService:
                "GROUP BY customer_id) a ON a.customer_id = c.id")
         total = self.db.query_one(
             f"SELECT COUNT(*) AS n FROM customers c {where}", tuple(params))["n"]
-        # balance_owed = SUM(their unpaid 'Debt' sales) - SUM(their repayments)
-        bal = ("(c.opening_debt_minor "
-               "+ COALESCE((SELECT SUM(grand_total_minor) FROM sales "
-               "WHERE customer_id = c.id AND status='completed' "
-               "AND payment_method='Debt'),0) "
-               "- COALESCE((SELECT SUM(amount_minor) FROM customer_payments "
-               "WHERE customer_id = c.id),0)) AS balance_owed")
+        bal = _balance_owed_sql("c.opening_debt_minor", "c.id") + " AS balance_owed"
         rows = self.db.query(
             f"SELECT c.*, COALESCE(a.n,0) AS sales_count, a.last_date AS last_purchase, "
             f"COALESCE(a.spent,0) AS total_spent, {bal} FROM customers c {agg} {where} "
@@ -177,12 +199,7 @@ class CustomerService:
             clauses.append("(c.name LIKE ? OR c.phone LIKE ?)")
             params += [like, like]
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        bal = ("(c.opening_debt_minor "
-               "+ COALESCE((SELECT SUM(grand_total_minor) FROM sales "
-               "WHERE customer_id = c.id AND status='completed' "
-               "AND payment_method='Debt'),0) "
-               "- COALESCE((SELECT SUM(amount_minor) FROM customer_payments "
-               "WHERE customer_id = c.id),0))")
+        bal = _balance_owed_sql("c.opening_debt_minor", "c.id")
         spent = ("COALESCE((SELECT SUM(grand_total_minor) FROM sales "
                  "WHERE customer_id = c.id AND status='completed'),0)")
         row = self.db.query_one(
@@ -270,16 +287,13 @@ class CustomerService:
         """How much this customer currently owes: total of their unpaid 'Debt'
         sales minus everything they have repaid. Never negative in practice, but
         an overpayment would show as a negative (credit) balance."""
+        # Same formula as the list / list_totals (see _balance_owed_sql): opening
+        # debt + udhaar sales + payouts (cash paid back) - repayments. Bound '?'
+        # placeholders fill opening, then sales, payouts, payments in that order.
+        bal = _balance_owed_sql(
+            "COALESCE((SELECT opening_debt_minor FROM customers WHERE id = ?),0)", "?")
         row = self.db.query_one(
-            "SELECT COALESCE((SELECT opening_debt_minor FROM customers WHERE id = ?),0) "
-            "+ COALESCE((SELECT SUM(grand_total_minor) FROM sales "
-            "WHERE customer_id = ? AND status='completed' AND payment_method='Debt'),0) "
-            "- COALESCE((SELECT SUM(amount_minor) FROM customer_payments "
-            "WHERE customer_id = ?),0) "
-            # money we PAID BACK to the customer raises their balance toward zero
-            "+ COALESCE((SELECT SUM(amount_minor) FROM customer_payouts "
-            "WHERE customer_id = ?),0) AS bal",
-            (customer_id, customer_id, customer_id, customer_id))
+            f"SELECT {bal} AS bal", (customer_id,) * 4)
         return int(row["bal"] or 0)
 
     def record_payment(self, customer_id: int, amount_minor: int, *,
