@@ -64,8 +64,18 @@ class DashboardService:
         exp = self.db.query_one(
             "SELECT COALESCE(SUM(amount_minor),0) AS t FROM expenses "
             "WHERE expense_date >= ? AND expense_date <= ?", (start, end))
-        return {"sales": sales["t"], "count": sales["n"],
-                "profit": line_margin - bill_disc, "expenses": exp["t"]}
+        # Returns in the window reduce BOTH sales and profit (by the returned
+        # margin), exactly as report_service.profit does \u2014 so the dashboard
+        # cards agree with the Profit Report instead of overstating after a return.
+        ret = self.db.query_one(
+            "SELECT COALESCE(SUM(sri.line_total_minor),0) AS rev, "
+            "COALESCE(SUM(sri.unit_cost_minor*sri.qty),0) AS cost "
+            "FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id "
+            "WHERE sr.return_date >= ? AND sr.return_date <= ?", sp)
+        ret_rev, ret_cost = ret["rev"], ret["cost"]
+        return {"sales": sales["t"] - ret_rev, "count": sales["n"],
+                "profit": line_margin - bill_disc - (ret_rev - ret_cost),
+                "expenses": exp["t"]}
 
     # -- summary ------------------------------------------------------
     def summary(self, date_from: str | None = None,

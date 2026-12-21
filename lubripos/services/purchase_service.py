@@ -123,7 +123,9 @@ class PurchaseService:
                 # already qty*cost - line discount) divided by qty and rounded to
                 # a whole minor unit. The whole-bill discount is a general saving
                 # not attributable to one product, so it does NOT change cost.
-                eff_unit_cost = round(line["line_total_minor"] / line["qty"])
+                # integer half-up, matching core.money ROUND_HALF_UP (Python
+                # round() uses banker rounding on a binary float)
+                eff_unit_cost = (line["line_total_minor"] + line["qty"] // 2) // line["qty"]
                 #
                 # MARKUP PRICING: if the product carries a markup (> 0), the sale
                 # price is auto-derived from the new cost (cost * (1 + markup)),

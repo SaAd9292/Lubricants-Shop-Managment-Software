@@ -88,19 +88,16 @@ def main() -> int:
     check(not ok and "discount" in msg.lower(),
           "cashier WITHOUT sale.discount is blocked from discounting")
 
-    print("\n[perms] recovery / money.transfer / record.edit / record.delete")
+    print("\n[perms] recovery / record.edit / record.delete")
     from lubripos.controllers.customer_controller import CustomerController
-    from lubripos.controllers.transfer_controller import TransferController
     from lubripos.services.customer_service import CustomerService
-    from lubripos.services.payment_account_service import PaymentAccountService
 
-    # as admin: set up a customer with debt + a payment account
+    # as admin: set up a customer with debt
     current_session.login(CurrentUser(id=1, username="admin", full_name="A", role="admin"))
     cust_id = CustomerService(ctx.db).create({"name": "Debtor",
                                              "opening_debt_minor": 500000})
-    acc = PaymentAccountService(ctx.db).create({"method": "JazzCash", "name": "JC"})
 
-    # cashier with recovery grant (but NOT record.delete/edit/transfer)
+    # cashier with recovery grant (but NOT record.delete/edit)
     us.create_user(username="rec", password="pass123", role="cashier",
                    permissions=["dashboard", "recovery"])
     cur = auth.authenticate("rec", "pass123")
@@ -112,14 +109,11 @@ def main() -> int:
     check(not ok, "recovery grant alone does NOT allow reversing (needs record.delete)")
     ok, _, _ = cc.edit_recovery(pay_id, amount_major=900.0)
     check(not ok, "recovery grant alone does NOT allow editing (needs record.edit)")
-    ok, _, _ = TransferController(ctx).create(
-        from_account_id=acc, to_account_id=None, amount=100.0)
-    check(not ok, "no money.transfer grant blocks moving money")
 
     # cashier with the action grants
     us.create_user(username="pow", password="pass123", role="cashier",
                    permissions=["dashboard", "recovery", "record.edit",
-                                "record.delete", "money.transfer"])
+                                "record.delete"])
     cup = auth.authenticate("pow", "pass123")
     current_session.login(cup)
     ccp = CustomerController(ctx)
@@ -128,9 +122,6 @@ def main() -> int:
     check(ok, "record.edit grant allows editing a recovery")
     ok, _, _ = ccp.reverse_recovery(pay2)
     check(ok, "record.delete grant allows reversing a recovery")
-    ok, _, _ = TransferController(ctx).create(
-        from_account_id=acc, to_account_id=None, amount=100.0)
-    check(ok, "money.transfer grant allows moving money")
 
     ctx.shutdown()
     n = sum(_r)

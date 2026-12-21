@@ -219,6 +219,28 @@ def main() -> int:
     except ValidationError:
         check(True, "record_payout rejects a future date")
 
+    print("\n[balance] list / totals balance includes payouts (regression)")
+    # Bug: the customer list and 'Owed by customers' total omitted payouts
+    # (cash paid back to the customer), so they under-reported the balance that
+    # the ledger dialog showed. All reads must agree.
+    pm = ps.create({"name": "Payout Oil", "sale_price_minor": 10000,
+                    "purchase_price_minor": 6000, "stock_qty": 100})
+    mc = cs.create({"name": "Mismatch Cust"})
+    mcid = mc["id"] if isinstance(mc, dict) else mc
+    ss.create_sale(items=[{"product_id": pm, "qty": 2}], cashier_id=1,
+                   cashier_name="Cashier", payment_method="Debt",
+                   customer_id=mcid, customer_name="Mismatch Cust")
+    cs.record_payout(mcid, 5000, method="Cash", payout_date="2026-09-15 12:00:00")
+    truth = cs.balance_owed(mcid)
+    check(truth == 25000, "balance_owed = 20000 debt + 5000 payout")
+    check(cs.debt_ledger(mcid)["balance"] == truth, "ledger balance matches balance_owed")
+    lrow = [r for r in cs.list_customers(search="Mismatch Cust")["rows"]
+            if r["id"] == mcid][0]
+    check(lrow["balance_owed"] == truth,
+          "LIST balance_owed includes payouts (matches the ledger dialog)")
+    check(cs.list_totals(search="Mismatch Cust")["receivable"] == truth,
+          "list_totals receivable includes payouts")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

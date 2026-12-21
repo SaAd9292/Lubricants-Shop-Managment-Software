@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
 
 from ..app_context import AppContext
 from ..controllers.sale_controller import SaleController
-from ..controllers.payment_account_controller import PaymentAccountController
 from ..core import money
 from ..core.session import current_session
 from ..core.i18n import tr
@@ -37,7 +36,9 @@ from .sale_receipt_dialog import SaleReceiptDialog
 
 # Cart columns
 C_NUM, C_ITEM, C_PRICE, C_QTY, C_DISC, C_TOTAL, C_ACTION = range(7)
-_METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash", "Debt"]
+# Cash-only shop: Cash or Debt (credit / udhaar). Bank/EasyPaisa/JazzCash
+# removed as payment options on Saad's request.
+_METHODS = ["Cash", "Debt"]
 
 
 def _esc(text: str) -> str:
@@ -88,7 +89,6 @@ class POSView(QWidget):
         super().__init__()
         self.ctx = ctx
         self.controller = SaleController(ctx)
-        self.pay_ctl = PaymentAccountController(ctx)
         self._symbol, self._minor_units = self.controller.currency()
         self._decimals = max(0, len(str(self._minor_units)) - 1)
         self._status_timer = QTimer(self)
@@ -303,16 +303,6 @@ class POSView(QWidget):
             self._method_group.addButton(chip)
             chips.addWidget(chip)
         pl.addLayout(chips)
-        self._method_group.buttonClicked.connect(lambda _btn: self._reload_accounts())
-
-        acct_row = QHBoxLayout()
-        self.account_label = QLabel(tr("Account"))
-        self.account = QComboBox()
-        acct_row.addWidget(self.account_label)
-        acct_row.addStretch(1)
-        acct_row.addWidget(self.account)
-        pl.addLayout(acct_row)
-        self._reload_accounts()
 
         pl.addStretch(1)
 
@@ -543,27 +533,6 @@ class POSView(QWidget):
         else:
             self.cust_hint.setText("No previous purchases on record.")
 
-    def _reload_accounts(self) -> None:
-        """Populate the account dropdown for the chosen method. Cash has no
-        account; a method with none configured shows a hint and the sale then
-        records just the method."""
-        method = self._selected_method()
-        self.account.clear()
-        if method in ("Cash", "Debt"):
-            self.account_label.setEnabled(False)
-            self.account.setEnabled(False)
-            return
-        self.account_label.setEnabled(True)
-        accounts = self.pay_ctl.list(method=method, active_only=True)
-        if not accounts:
-            self.account.addItem("(no accounts - add in Settings)", None)
-            self.account.setEnabled(False)
-            return
-        self.account.setEnabled(True)
-        for a in accounts:
-            label = a["name"] + (f"  -  {a['account_no']}" if a.get("account_no") else "")
-            self.account.addItem(label, a["id"])
-
     # -- totals -------------------------------------------------------
     def _recompute(self) -> None:
         subtotal = 0
@@ -666,7 +635,7 @@ class POSView(QWidget):
         if method == "Debt":
             dlg = _PartialPayDialog(self, self.controller,
                                     getattr(self, "_grand_minor", 0),
-                                    self._symbol, self._minor_units, self.pay_ctl)
+                                    self._symbol, self._minor_units)
             if dlg.exec() != QDialog.Accepted:
                 return
             down_payment, down_payment_method, down_payment_account_id = dlg.values()
@@ -674,7 +643,7 @@ class POSView(QWidget):
         ok, msg, summary = self.controller.checkout(
             lines=lines, discount=self.discount.value(),
             payment_method=method,
-            payment_account_id=self.account.currentData(), amount_paid=0,
+            payment_account_id=None, amount_paid=0,
             customer_name=self.cust_name.text(),
             customer_phone=self.cust_phone.text(),
             notes=self.sale_notes.text(),
@@ -807,15 +776,10 @@ class _ReorderDialog:
 
 class _PartialPayDialog(QDialog):
     """On a credit (udhaar) sale, ask how much the customer is paying NOW.
-    0 = full credit; a part-payment is recorded against their tab, hitting cash
-    or bank by the chosen method."""
+    0 = full credit; a part-payment is recorded against their tab as Cash."""
 
-    _METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
-
-    def __init__(self, parent, controller, total_minor, symbol, minor_units,
-                 pay_ctl) -> None:
+    def __init__(self, parent, controller, total_minor, symbol, minor_units) -> None:
         super().__init__(parent)
-        self.pay_ctl = pay_ctl
         self._mu = minor_units or 100
         self.setWindowTitle("Credit sale — paid now?")
         self.setMinimumWidth(380)
@@ -826,24 +790,13 @@ class _PartialPayDialog(QDialog):
         info.setWordWrap(True)
         root.addWidget(info)
 
-        row = QHBoxLayout()
         self.amount = QDoubleSpinBox()
         self.amount.setMaximum(max(0.0, total_minor / self._mu))
         self.amount.setDecimals(2)
         self.amount.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.amount.setPrefix(f"{symbol} ")
         self.amount.setValue(0)
-        self.method = QComboBox()
-        for m in self._METHODS:
-            self.method.addItem(m, m)
-        self.method.currentTextChanged.connect(self._reload_accounts)
-        row.addWidget(self.amount, 1)
-        row.addWidget(self.method)
-        root.addLayout(row)
-
-        self.account = QComboBox()
-        root.addWidget(self.account)
-        self._reload_accounts()
+        root.addWidget(self.amount)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.button(QDialogButtonBox.Ok).setText("Complete sale")
@@ -851,26 +804,6 @@ class _PartialPayDialog(QDialog):
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
-    def _reload_accounts(self) -> None:
-        m = self.method.currentText()
-        self.account.clear()
-        if m == "Cash":
-            self.account.addItem("", None)
-            self.account.setEnabled(False)
-            return
-        self.account.setEnabled(True)
-        try:
-            accts = self.pay_ctl.list(method=m, active_only=True)
-        except Exception:
-            accts = []
-        if not accts:
-            self.account.addItem("(no accounts — add in Settings)", None)
-            return
-        for a in accts:
-            label = a["name"] + (f"  -  {a['account_no']}" if a.get("account_no") else "")
-            self.account.addItem(label, a["id"])
-
     def values(self) -> tuple:
-        m = self.method.currentText()
-        acc = None if m == "Cash" else self.account.currentData()
-        return self.amount.value(), m, acc
+        # Cash-only shop: a part-payment at a credit sale is always Cash.
+        return self.amount.value(), "Cash", None

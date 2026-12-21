@@ -27,7 +27,6 @@ from ..controllers.expense_controller import ExpenseController
 from ..core import money
 from ..core.session import current_session
 from ..ui.toast import show_toast
-from .payment_accounts_dialog import PaymentAccountsDialog
 from .security_prompt import require_admin_password
 
 
@@ -154,23 +153,9 @@ class SettingsView(QWidget):
         tax_form.addRow("", self.tax_inclusive)
         self.tabs.addTab(self._scrolled(tax), "Tax")
 
-        # ---- Payment Accounts tab ----
+        # ---- Cash Drawer tab ----
         pay = QWidget()
         pay_lay = QVBoxLayout(pay)
-        pay_hint = QLabel(
-            "Manage the shop's Bank / EasyPaisa / JazzCash accounts. The cashier "
-            "picks one at checkout, and the day-close report totals money received "
-            "per account.")
-        pay_hint.setWordWrap(True)
-        pay_hint.setObjectName("Muted")
-        pay_lay.addWidget(pay_hint)
-        pay_row = QHBoxLayout()
-        manage_btn = QPushButton("Manage payment accounts…")
-        manage_btn.setObjectName("Secondary")
-        manage_btn.clicked.connect(self._manage_payment_accounts)
-        pay_row.addWidget(manage_btn)
-        pay_row.addStretch(1)
-        pay_lay.addLayout(pay_row)
 
         # Opening cash: the physical cash in the drawer the day the shop starts
         # tracking. The running Cash-in-Hand builds from here.
@@ -200,7 +185,7 @@ class SettingsView(QWidget):
         pay_lay.addWidget(cash_hint)
 
         pay_lay.addStretch(1)
-        self.tabs.addTab(self._scrolled(pay), "Payment Accounts")
+        self.tabs.addTab(self._scrolled(pay), "Cash Drawer")
 
         # ---- Expense Categories tab (admin-only, like the rest of Settings) ----
         ec = QWidget()
@@ -413,9 +398,6 @@ class SettingsView(QWidget):
             self.logo_lbl.setText(os.path.basename(path) if path else "logo set")
         else:
             self.logo_lbl.setText("(none)")
-
-    def _manage_payment_accounts(self) -> None:
-        PaymentAccountsDialog(self.ctx, self).exec()
 
     # -- expense categories -------------------------------------------
     def _reload_expense_categories(self) -> None:
