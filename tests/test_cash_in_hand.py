@@ -39,7 +39,6 @@ def main() -> int:
     sc = SaleController(ctx)
     pc = PurchaseController(ctx)
     cash = CashService(ctx.db)
-    mu = ctx.company.get_company().get("currency_minor_units", 100)
 
     D1, D2, D3 = "2026-01-10", "2026-01-11", "2026-01-12"
     A = ps.create({"name": "Oil", "sale_price_minor": 100000,
