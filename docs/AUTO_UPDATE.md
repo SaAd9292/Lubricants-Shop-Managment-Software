@@ -29,14 +29,20 @@ Already done once via `python tools/keygen.py`:
 ## Cutting a release
 1. Bump `__version__` in `lubripos/__init__.py` (and `AppVersion` in the `.iss`).
 2. Build the installer: `installer\build_installer.bat`
-   → `installer/output/Penguix-Setup-<version>.exe`
+   (auto-locates `ISCC.exe`) → `installer/output/Penguix-Setup-<version>.exe`
 3. Build + sign the manifest:
    ```
    python tools/release.py --installer installer/output/Penguix-Setup-<version>.exe \
                            --notes "What changed in this version"
    ```
    → writes `dist/latest.json`
-4. Publish both as assets on a release tagged `v<version>`:
+4. Publish both files as assets on a release tagged `v<version>` (the leading `v` is
+   mandatory, or the manifest URL 404s). The normal way is the **GitHub website**:
+   *Releases → Draft a new release → tag `v<version>` → upload the installer exe
+   **and** `dist/latest.json` → Publish*.
+
+   If the GitHub CLI `gh` is installed (it is optional and not on every build PC),
+   the same thing from the terminal is:
    ```
    gh release create v<version> "installer/output/Penguix-Setup-<version>.exe" \
        "dist/latest.json" --title "v<version>" --notes "What changed"

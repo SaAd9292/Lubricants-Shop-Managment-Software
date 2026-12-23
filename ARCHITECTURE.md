@@ -396,10 +396,13 @@ upgrade if past-period accuracy is required — see §12.)
 
 ## 12. Known gaps / planned work (for the next engineer)
 
-- **Account settlement (wallet -> cash):** EasyPaisa/JazzCash accounts are staff
-  personal wallets; a digital sale sits there until the staff member hands cash
-  to the till at day end. A "settle to cash" flow (increments Cash in Hand,
-  clears a per-account outstanding) is designed but not yet built.
+- **Cash-only as of Dec 2026 (v2.4.x):** the shop takes **Cash or Credit (udhaar)**
+  only. The Bank/EasyPaisa/JazzCash payment-account pickers, the Payment Accounts and
+  Money Transfers screens, and the `money.transfer` permission were removed. The
+  `payment_accounts`/`money_transfers` tables and `transfer_service`/
+  `payment_account_service` are **kept** so reports and cash-in-hand can still read
+  legacy non-cash rows; don't reintroduce the pickers. The old "wallet → cash
+  settlement" flow was dropped with them.
 - **Cash baseline history:** the opening float is a single field; a table of
   dated baselines would keep past-quarter cash ledgers accurate across resets.
 - **No login lockout / rate-limiting:** brute force is only possible with local
