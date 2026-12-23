@@ -390,7 +390,8 @@ A lightweight in-house translation layer (`core/i18n.py`, a plain dict plus a
 receipt; Urdu is shown left-to-right to avoid re-flowing every layout. A
 **touchscreen mode** adds an on-screen numeric keypad to the Sale screen whose keys
 never steal focus, so one shared pad drives every numeric field. Both are admin
-settings.
+settings. (The keypad was removed in December 2026, when the Sale screen was rebuilt
+around the keyboard and barcode scanner.)
 
 ### 14.5 Auto-update (the biggest addition)
 Penguix updates itself from **GitHub Releases** using an **Ed25519-signed manifest**.

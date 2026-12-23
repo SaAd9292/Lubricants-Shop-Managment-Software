@@ -72,7 +72,7 @@ lubripos/
                        # payables, customers, reports, backup, update, company, ...)
   controllers/         # mediate views <-> services, enforce roles/permissions, convert money
   views/               # PySide6 screens (no SQL, no business logic)
-  ui/                  # theme (QSS), SVG icons, shared widgets, on-screen numeric keypad
+  ui/                  # theme (QSS), SVG icons, shared widgets
   reports/             # PDF invoices + PDF/Excel report exporters
 tools/                 # keygen.py (Ed25519 update keys) + release.py (sign the update manifest)
 docs/                  # AUTO_UPDATE.md, HOW_PENGUIX_WAS_BUILT.md
@@ -132,10 +132,9 @@ Rule of thumb: **views never touch the database; services never import Qt.**
   expenses, tax), each with PDF + Excel export + print; profit/day-close are net of returns.
 - **Dashboard** — today/week/month toggle, sales trend chart, sales/profit/expenses,
   stock value, low-stock + inactive-product alerts.
-- **Settings (tabbed, admin-only)** — Shop · Currency & Invoice · Display (language +
-  touchscreen) · Tax · Payment Accounts · Updates · Danger Zone (flush).
-- **Localization** — English / Urdu toggle (counter screens, LTR); optional on-screen
-  numeric keypad for touchscreens.
+- **Settings (tabbed, admin-only)** — Shop · Currency & Invoice · Display (theme +
+  language) · Tax · Payment Accounts · Updates · Danger Zone (flush).
+- **Localization** — English / Urdu toggle (counter screens, LTR).
 - **Backup & restore** — whole-database online backup, daily auto-backup, restore,
   choose-save-location, configurable auto-backup folder.
 - **Users & roles** — admin CRUD, password reset, active control, per-user privileges.

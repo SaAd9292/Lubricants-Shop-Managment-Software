@@ -32,17 +32,17 @@ def main() -> int:
     i18n.set_language("xx")
     check(i18n.current_language() == "en", "unknown language -> English")
 
-    print("\n[i18n] settings persist language + touch_mode")
+    print("\n[i18n] settings persist language")
     cfg = Config(data_root=Path(tempfile.mkdtemp())); cfg.ensure_dirs()
     ctx = AppContext(config=cfg)
     ver = int(ctx.db.query_one("SELECT value FROM app_meta WHERE key='schema_version'")["value"])
     check(ver >= 10, f"schema_version >= 10 (got {ver})")
     c0 = ctx.company.get_company()
-    check(c0.get("language") == "en" and c0.get("touch_mode") == 0,
-          "defaults: English, touch off")
-    ctx.company.update_company({"language": "ur", "touch_mode": 1})
+    check(c0.get("language") == "en",
+          "defaults: English")
+    ctx.company.update_company({"language": "ur"})
     c1 = ctx.company.get_company()
-    check(c1["language"] == "ur" and c1["touch_mode"] == 1, "settings saved")
+    check(c1["language"] == "ur", "settings saved")
     ctx.shutdown()
 
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")

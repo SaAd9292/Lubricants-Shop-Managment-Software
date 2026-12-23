@@ -11,30 +11,18 @@ from __future__ import annotations
 from typing import Any
 
 from ..app_context import AppContext
-from ..core import money
-from ..core.exceptions import LubriPosError
-from ..core.logging_config import get_logger
-from ..core.session import current_session
 from ..services.product_service import ProductService
 from ..services.taxonomy_service import TaxonomyService
+from .base_controller import BaseController
 
-log = get_logger(__name__)
 
+class ProductController(BaseController):
+    _subject = "Product"
 
-class ProductController:
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.products = ProductService(ctx.db, ctx.audit)
         self.taxonomy = TaxonomyService(ctx.db, ctx.audit)
-
-    # -- currency -----------------------------------------------------
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(minor, sym, mu)
 
     # -- reads --------------------------------------------------------
     def list(self, **kwargs) -> dict[str, Any]:
@@ -72,13 +60,12 @@ class ProductController:
 
     def save(self, form: dict[str, Any], product_id: int | None = None) -> tuple[bool, str, int | None]:
         """form prices are decimals (str/float); convert to minor units here."""
-        _, mu = self.currency()
         data = dict(form)
         try:
             if "purchase_price" in data:
-                data["purchase_price_minor"] = money.to_minor(data.pop("purchase_price"), mu)
+                data["purchase_price_minor"] = self.to_minor(data.pop("purchase_price"))
             if "sale_price" in data:
-                data["sale_price_minor"] = money.to_minor(data.pop("sale_price"), mu)
+                data["sale_price_minor"] = self.to_minor(data.pop("sale_price"))
             # Markup comes from the form as a percent (e.g. 18.5) -> basis points
             # (1850). bps keeps it an exact integer, consistent with tax storage.
             if "markup" in data:
@@ -122,19 +109,3 @@ class ProductController:
         return self._guarded(
             lambda uid: self.products.hard_delete(product_id, user_id=uid) or product_id,
             "record.delete")
-
-    # -- internal -----------------------------------------------------
-    def _guarded(self, op, perm: str | None = None) -> tuple[bool, str, int | None]:
-        """Run a write op under the given privilege, mapping errors to UI.
-        perm=None means admin-only (creates); an edit/delete passes the matching
-        app-wide action grant (record.edit / record.delete)."""
-        try:
-            user = (current_session.require_permission(perm) if perm
-                    else current_session.require_role("admin"))
-            result_id = op(user.id)
-            return True, "ok", result_id
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover - unexpected
-            log.exception("Product operation failed")
-            return False, f"Unexpected error: {exc}", None

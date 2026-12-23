@@ -12,11 +12,7 @@ the Day-Close report automatically.
 """
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-
-from PySide6.QtCore import Qt, QDate, QEvent, QStringListModel, QUrl, Signal
+from PySide6.QtCore import Qt, QDate, QEvent, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QCompleter, QDateEdit, QDialog,
@@ -28,8 +24,9 @@ from PySide6.QtWidgets import (
 from ..app_context import AppContext
 from ..controllers.customer_controller import CustomerController
 from ..core.session import current_session
-from ..reports.report_exporter import to_pdf
 from ..ui.toast import show_toast
+from .list_common import open_as_pdf, select_record
+from .entry_common import load_type_ahead, type_ahead
 
 # Cash Recovery/payout is Cash-only; this list is just the edit-dialog picker.
 _METHODS = ["Cash"]
@@ -114,13 +111,7 @@ class CashRecoveryView(QWidget):
         # customer type-ahead
         self.cust = QLineEdit()
         self.cust.setPlaceholderText("Type the customer's name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self._suggest.setMaxVisibleItems(10)
-        self.cust.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._on_pick)
+        self._suggest = type_ahead(self, self.cust, self._on_pick)
         self.cust.editingFinished.connect(self._sync_customer)
         form.addRow("Customer", self.cust)
         cl.addLayout(form)
@@ -214,14 +205,7 @@ class CashRecoveryView(QWidget):
             rows = self.controller.list(search="", limit=100000)["rows"]
         except Exception:
             rows = []
-        self._index = {}
-        names: list[str] = []
-        for c in rows:
-            key = (c.get("name") or "").lower()
-            if key and key not in self._index:
-                self._index[key] = c
-                names.append(c["name"])
-        self._suggest.setModel(QStringListModel(names, self._suggest))
+        self._index = load_type_ahead(self._suggest, rows)
 
     def _on_pick(self, text: str) -> None:
         self._sync_customer(text)
@@ -503,14 +487,7 @@ class RecoveryHistoryPanel(QWidget):
         }
 
     def _print(self) -> None:
-        try:
-            company = self.controller.ctx.company.get_company()
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            path = to_pdf(self._report(), company, os.path.join(
-                tempfile.gettempdir(), f"recovery_history_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Print failed", str(exc))
+        open_as_pdf(self, self._report(), self.controller.ctx.company.get_company(), "recovery_history")
 
     def _sync_btn(self) -> None:
         sel = self._selected()
@@ -679,13 +656,10 @@ class RecoveryEditDialog(QDialog):
             rows = controller.list(search="", limit=100000)["rows"]
         except Exception:
             rows = []
-        want = detail.get("customer_id")
-        sel = 0
-        for i, c in enumerate(rows):
+        for c in rows:
             self.cust.addItem(c["name"], c["id"])
-            if c["id"] == want:
-                sel = i
-        self.cust.setCurrentIndex(sel)
+        select_record(self.cust, detail.get("customer_id"),
+                      detail.get("customer_name") or "")
         form.addRow("Customer", self.cust)
 
         sym, self._mu = controller.currency()

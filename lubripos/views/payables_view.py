@@ -7,12 +7,7 @@ non-admins).
 """
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-
-from PySide6.QtCore import Qt, QEvent, QTimer, QDate, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import Qt, QEvent, QTimer, QDate
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDateEdit,
     QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
@@ -21,10 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..app_context import AppContext
-from ..reports.report_exporter import to_pdf
 from ..core.session import current_session
 from ..controllers.payable_controller import PayableController
 from ..ui.widgets import DataTable, resize_within_screen
+from .list_common import open_as_pdf
+from ..core import money
 
 # Supplier payments come out of the single cash till. Bank/EasyPaisa/JazzCash
 # removed as options (cash-only shop).
@@ -179,7 +175,7 @@ class PayablesView(QWidget):
         last_date = QDate.currentDate()
         last_method = _METHODS[0]
         while True:
-            dlg = RecordPaymentDialog(self, name, bal / mu,
+            dlg = RecordPaymentDialog(self, name,
                                       init_date=last_date, init_method=last_method,
                                       balance_text=self.controller.fmt(bal))
             if dlg.exec() != QDialog.Accepted:
@@ -196,7 +192,7 @@ class PayablesView(QWidget):
             # is still owed after this payment
             last_date = QDate.fromString(data["date"], "yyyy-MM-dd")
             last_method = data["method"]
-            bal = bal - int(round(data["amount"] * mu))
+            bal = bal - money.to_minor(data["amount"], mu)
 
     def _open_ledger(self) -> None:
         sel = self._selected()
@@ -206,7 +202,7 @@ class PayablesView(QWidget):
 
 
 class RecordPaymentDialog(QDialog):
-    def __init__(self, parent, supplier_name: str, balance_dec: float,
+    def __init__(self, parent, supplier_name: str,
                  init_date: QDate | None = None, init_method: str | None = None,
                  balance_text: str = "") -> None:
         super().__init__(parent)
@@ -419,14 +415,7 @@ class LedgerDialog(QDialog):
     def _print(self) -> None:
         if not self._data:
             return
-        try:
-            company = self.controller.ctx.company.get_company()
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            path = to_pdf(self._report(), company, os.path.join(
-                tempfile.gettempdir(), f"supplier_ledger_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Print failed", str(exc))
+        open_as_pdf(self, self._report(), self.controller.ctx.company.get_company(), "supplier_ledger")
 
     # --- row drill-down: open the full purchase / payment / return -------
     def _open_entry(self, index) -> None:
@@ -521,9 +510,9 @@ class LedgerDialog(QDialog):
         entries = data.get("entries", [])
         self.tbl.setRowCount(len(entries))
         for r, e in enumerate(entries):
-            for c, (_, key, money) in enumerate(self._LCOLS):
+            for c, (_, key, is_money) in enumerate(self._LCOLS):
                 val = e.get(key)
-                if money:
+                if is_money:
                     self.tbl.setItem(r, c, _money_item("" if val is None else fmt(val)))
                 else:
                     self.tbl.setItem(r, c, QTableWidgetItem("" if val is None else str(val)))

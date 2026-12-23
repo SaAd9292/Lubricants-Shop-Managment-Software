@@ -3,29 +3,21 @@
 """
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-from pathlib import Path
-
 from PySide6.QtCore import Qt, QTimer, QDate
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDateEdit, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
 from ..controllers.customer_controller import CustomerController
-from ..reports.report_exporter import to_pdf, to_xlsx
 from ..services.column_presets import ColumnPresetStore
 from ..ui.widgets import DataTable, number_rows, resize_within_screen
 from .column_select_dialog import ColumnSelectDialog
+from .list_common import PagedListMixin, export_report
 
-PAGE_SIZE = 25
 # label, sort key, right-aligned?
 COLUMNS = [("Name", "name", False), ("Phone", None, False),
            ("Address", None, False),
@@ -40,13 +32,13 @@ def _money_item(text: str) -> QTableWidgetItem:
     return it
 
 
-class CustomersView(QWidget):
+class CustomersView(PagedListMixin, QWidget):
+    row_noun = "customers"
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
         self.controller = CustomerController(ctx)
-        self._page = 0
-        self._total = 0
         self._sort_by = "name"
         self._sort_dir = "asc"
         self._debounce = QTimer(self)
@@ -100,7 +92,8 @@ class CustomersView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().sectionClicked.connect(self._on_sort)
+        self.table.horizontalHeader().sectionClicked.connect(
+            lambda col: self._toggle_sort(COLUMNS[col][1]))
         # double-click opens the customer's money ledger (Purchase history has its button)
         self.table.doubleClicked.connect(lambda: self._open_ledger())
         root.addWidget(self.table, 1)
@@ -135,29 +128,15 @@ class CustomersView(QWidget):
         footer.addWidget(edit_btn)
         footer.addWidget(self.del_btn)
         footer.addStretch(1)
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     # -- data ---------------------------------------------------------
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
-
     def _reload(self) -> None:
         res = self.controller.list(
             search=self.search.text(), only_active=not self.f_inactive.isChecked(),
             sort_by=self._sort_by, sort_dir=self._sort_dir,
-            limit=PAGE_SIZE, offset=self._page * PAGE_SIZE)
+            limit=self.page_size, offset=self._page * self.page_size)
         self._total = res["total"]
         self._populate(res["rows"])
         self._update_pagination()
@@ -178,7 +157,7 @@ class CustomersView(QWidget):
 
     def _populate(self, rows: list[dict]) -> None:
         self.table.setRowCount(len(rows))
-        number_rows(self.table, self._page * PAGE_SIZE + 1)
+        number_rows(self.table, self._page * self.page_size + 1)
         for r, c in enumerate(rows):
             name = QTableWidgetItem(c["name"] + ("" if c["is_active"] else "  (inactive)"))
             name.setData(Qt.UserRole, c["id"])
@@ -200,40 +179,6 @@ class CustomersView(QWidget):
             else:
                 bcell = _money_item("—")
             self.table.setItem(r, 6, bcell)
-
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(f"Page {self._page + 1} of {pages}   ({self._total} customers)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
-    def _on_sort(self, col: int) -> None:
-        key = COLUMNS[col][1]
-        if not key:
-            return
-        if self._sort_by == key:
-            self._sort_dir = "desc" if self._sort_dir == "asc" else "asc"
-        else:
-            self._sort_by, self._sort_dir = key, "asc"
-        self._page = 0
-        self._reload()
-
-    def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        it = self.table.item(row, 0)
-        return it.data(Qt.UserRole) if it else None
 
     # -- actions ------------------------------------------------------
     def _add(self) -> None:
@@ -314,22 +259,7 @@ class CustomersView(QWidget):
                   "subtitle": f"{scope} · {len(customers)} customer(s)",
                   "columns": columns, "rows": rows, "orientation": orientation,
                   "summary": summary}
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            if fmt == "xlsx":
-                suggested = str(Path.home() / f"customers_{stamp}.xlsx")
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self, "Save customers as", suggested, "Excel files (*.xlsx)")
-                if not chosen:
-                    return
-                path = to_xlsx(report, company, chosen)
-                QMessageBox.information(self, "Exported", f"Saved to:\n{path}")
-            else:  # pdf -> open for printing
-                path = to_pdf(report, company, os.path.join(
-                    tempfile.gettempdir(), f"customers_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
+        export_report(self, report, company, fmt, "customers", "customers")
 
     def _edit_selected(self) -> None:
         cid = self._selected_id()
@@ -824,19 +754,4 @@ class CustomerLedgerDialog(QDialog):
         company = self.controller.ctx.company.get_company()
         report = self._report()
         cust = report["subtitle"].split("  ·  ")[0].replace(" ", "_")
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            if fmt == "xlsx":
-                suggested = str(Path.home() / f"ledger_{cust}_{stamp}.xlsx")
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self, "Save ledger as", suggested, "Excel files (*.xlsx)")
-                if not chosen:
-                    return
-                path = to_xlsx(report, company, chosen)
-                QMessageBox.information(self, "Exported", f"Saved to:\n{path}")
-            else:   # pdf -> open for printing
-                path = to_pdf(report, company, os.path.join(
-                    tempfile.gettempdir(), f"ledger_{cust}_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
+        export_report(self, report, company, fmt, f"ledger_{cust}", "ledger")

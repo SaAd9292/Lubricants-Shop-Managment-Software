@@ -11,9 +11,11 @@ it can never desync and is fully auditable.
                      + cash sales            (sales, method=Cash, completed)
                      + cash debt repayments  (customer_payments, method=Cash/NULL)
                      - cash refunds           (sale_returns, method=Cash/NULL)
+                     - customer payouts       (customer_payouts, method=Cash/NULL)
                      - expenses               (all expenses are cash out)
                      - purchase payments      (purchases.amount_paid, cash from till)
                      - supplier payments      (supplier_payments, cash from till)
+                     +/- old transfers        (money_transfers, cash side)
 
 Only movements dated on/after `cash_opening_date` are counted; earlier history
 is considered baked into the opening float, so it is never double-counted.
@@ -28,7 +30,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, where_sql
 from ..database.connection import Database
 
 
@@ -51,19 +53,12 @@ class CashService:
              d_from: str | None, d_to: str | None, extra: str = "") -> int:
         """SUM(amount_col) over rows whose DATE part is within [d_from, d_to]
         (either bound optional, both inclusive), plus an optional extra SQL
-        predicate. Dates are stored as 'YYYY-MM-DD HH:MM:SS'; we compare on the
-        10-char date prefix so a time component never excludes a row."""
-        conds: list[str] = []
-        params: list[Any] = []
-        if d_from:
-            conds.append(f"substr({date_col},1,10) >= ?"); params.append(d_from)
-        if d_to:
-            conds.append(f"substr({date_col},1,10) <= ?"); params.append(d_to)
+        predicate."""
+        conds, params = date_range(date_col, d_from, d_to)
         if extra:
             conds.append(extra)
-        where = (" WHERE " + " AND ".join(conds)) if conds else ""
         return int(self.db.query_one(
-            f"SELECT COALESCE(SUM({amount_col}),0) v FROM {table}{where}",
+            f"SELECT COALESCE(SUM({amount_col}),0) v FROM {table} {where_sql(conds)}",
             tuple(params))["v"])
 
     # -- cash movement components (all as positive amounts) ----------
@@ -76,17 +71,12 @@ class CashService:
                          d_from, d_to, "COALESCE(method,'Cash')='Cash'")
 
     def _cash_refunds(self, d_from, d_to) -> int:
-        conds = ["COALESCE(sr.method,'Cash')='Cash'"]
-        params: list[Any] = []
-        if d_from:
-            conds.append("substr(sr.return_date,1,10) >= ?"); params.append(d_from)
-        if d_to:
-            conds.append("substr(sr.return_date,1,10) <= ?"); params.append(d_to)
-        where = " WHERE " + " AND ".join(conds)
+        conds, params = date_range("sr.return_date", d_from, d_to)
+        conds.append("COALESCE(sr.method,'Cash')='Cash'")
         return int(self.db.query_one(
             "SELECT COALESCE(SUM(sri.line_total_minor),0) v "
-            "FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id"
-            + where, tuple(params))["v"])
+            "FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id "
+            + where_sql(conds), tuple(params))["v"])
 
     def _expenses(self, d_from, d_to) -> int:
         return self._sum("expenses", "amount_minor", "expense_date", d_from, d_to)

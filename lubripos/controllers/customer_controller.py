@@ -8,28 +8,19 @@ from __future__ import annotations
 from typing import Any
 
 from ..app_context import AppContext
-from ..core import money
-from ..core.exceptions import LubriPosError
 from ..core.logging_config import get_logger
-from ..core.session import current_session
 from ..services.customer_service import CustomerService
+from .base_controller import BaseController
 
 log = get_logger(__name__)
 
 
-class CustomerController:
+class CustomerController(BaseController):
+    _subject = "Customer"
+
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.customers = CustomerService(ctx.db, ctx.audit)
-
-    # -- currency -----------------------------------------------------
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(minor, sym, mu)
 
     # -- reads --------------------------------------------------------
     def list(self, **kwargs) -> dict[str, Any]:
@@ -60,9 +51,8 @@ class CustomerController:
         payment_date optionally back-dates the recovery.
         Returns (ok, msg, payment_id) so the caller can print a receipt."""
         def op(uid):
-            _, mu = self.currency()
             return self.customers.record_payment(
-                customer_id, money.to_minor(amount_major or 0, mu),
+                customer_id, self.to_minor(amount_major or 0),
                 method=method, account_id=account_id, account_name=account_name,
                 notes=notes, user_id=uid, payment_date=payment_date)
         return self._guarded(op, "recovery")
@@ -74,9 +64,8 @@ class CustomerController:
         """Pay a customer back (we owe them). amount_major in currency units.
         Returns (ok, msg, payout_id)."""
         def op(uid):
-            _, mu = self.currency()
             return self.customers.record_payout(
-                customer_id, money.to_minor(amount_major or 0, mu),
+                customer_id, self.to_minor(amount_major or 0),
                 method=method, account_id=account_id, account_name=account_name,
                 notes=notes, user_id=uid, payout_date=payout_date)
         return self._guarded(op, "recovery")
@@ -112,8 +101,7 @@ class CustomerController:
         amount_major is in currency units. Fields left None are unchanged.
         (ok, msg, data)."""
         def op(uid):
-            _, mu = self.currency()
-            amt = None if amount_major is None else money.to_minor(amount_major, mu)
+            amt = None if amount_major is None else self.to_minor(amount_major)
             return self.customers.update_payment(
                 payment_id, customer_id=customer_id, amount_minor=amt, method=method,
                 account_id=account_id, account_name=account_name,
@@ -149,9 +137,8 @@ class CustomerController:
     def save(self, form: dict[str, Any], customer_id: int | None = None):
         # convert the opening-balance field (entered in rupees) to minor units
         if "opening_debt" in form:
-            _, mu = self.currency()
             form = dict(form)
-            form["opening_debt_minor"] = money.to_minor(form.pop("opening_debt") or 0, mu)
+            form["opening_debt_minor"] = self.to_minor(form.pop("opening_debt") or 0)
         def op(uid):
             if customer_id is None:
                 return self.customers.create(form, user_id=uid)
@@ -171,25 +158,6 @@ class CustomerController:
             or customer_id, "record.edit")
 
     def hard_delete(self, customer_id: int):
-        try:
-            user = current_session.require_permission("record.delete")
-            self.customers.delete(customer_id, user_id=user.id)
-            return True, "ok", customer_id
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Customer delete failed")
-            return False, f"Unexpected error: {exc}", None
-
-    def _guarded(self, op, perm: str = "customers"):
-        """Run a write under `perm` (admins always pass). Creating a customer uses
-        the Customers screen grant; edits/deletes/recoveries pass the matching
-        app-wide action grant instead (record.edit / record.delete / recovery)."""
-        try:
-            user = current_session.require_permission(perm)
-            return True, "ok", op(user.id)
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Customer operation failed")
-            return False, f"Unexpected error: {exc}", None
+        return self._guarded(
+            lambda uid: self.customers.delete(customer_id, user_id=uid) or customer_id,
+            "record.delete")

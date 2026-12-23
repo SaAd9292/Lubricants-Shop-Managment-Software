@@ -17,18 +17,35 @@ from decimal import Decimal
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-    QInputDialog,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout,
-    QWidget,
+    QAbstractSpinBox, QComboBox, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 from ..controllers.product_controller import ProductController
 from ..core.packs import name_with_pack, split_packs
+from ..ui.native_style import native_qss
 
 UNIT_TYPES = ["Piece", "Bottle", "Carton", "Litre", "Kg"]
+
+# Appended after native_qss("ProductForm"): section headings, and a prominent
+# accent "Save" so the primary action stands out from the flat grey buttons
+# (native_qss itself is shared with the Sale / Return screens, so we don't edit
+# it — these extra, more specific rules win where they apply).
+_EXTRA_QSS = """
+#ProductForm QLabel#Section {
+    color: #334155; font-weight: 700; font-size: 11px;
+    padding: 6px 0 3px 0; border-bottom: 1px solid #c8c8c8;
+}
+#ProductForm QLabel#Hint { color: #64748b; font-size: 11px; }
+#ProductForm QPushButton#Primary {
+    background: #2563eb; color: #ffffff; border: 1px solid #1d4ed8;
+    font-weight: 600; padding: 5px 20px;
+}
+#ProductForm QPushButton#Primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+#ProductForm QPushButton#Primary:pressed { background: #1e40af; }
+"""
 
 # Remembers the last-used selections across new-product dialogs in this session.
 _LAST: dict[str, Any] = {"brand_id": None, "category_id": None,
@@ -45,7 +62,12 @@ class ProductEditDialog(QDialog):
         self._decimals = max(0, len(str(self._minor_units)) - 1)
         self._saved_any = False
         self.setWindowTitle("Edit Product" if product_id else "Add Product")
-        self.setMinimumWidth(460)
+        # Wide, two-column form (matches the flat POS/Past-Date look) so the
+        # whole product fits on screen without a scrollbar. Explicit size: tall
+        # enough for every row + the button bar (never clip them), with only a
+        # little slack so there is no big empty band.
+        self.setMinimumSize(900, 415)
+        self.resize(960, 425)
         self._build_ui()
         self._load_lookups()
         if product_id:
@@ -65,24 +87,17 @@ class ProductEditDialog(QDialog):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # The form has many rows and this dialog is used on small / touchscreen
-        # displays, so the fields live inside a scroll area. The action buttons
-        # are pinned below it (outside the scroll area) so Save / Cancel stay
-        # visible no matter how far the form is scrolled.
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.viewport().setAutoFillBackground(False)
-        content = QWidget()
-        content.setAutoFillBackground(False)
-        scroll.setWidget(content)
+        # Flat native desktop look, matching the POS / Past-Date Sale screens.
+        # The stylesheet is scoped to this panel's objectName (#ProductForm) so
+        # it overrides the global theme here and never leaks to other screens.
+        panel = QWidget()
+        panel.setObjectName("ProductForm")
+        panel.setStyleSheet(native_qss("ProductForm") + _EXTRA_QSS)
+        root.addWidget(panel)
 
-        body = QVBoxLayout(content)
-        body.setContentsMargins(22, 22, 22, 22)
-
-        form = QFormLayout()
-        form.setSpacing(10)
+        body = QVBoxLayout(panel)
+        body.setContentsMargins(26, 22, 26, 18)
+        body.setSpacing(14)
 
         self.name = QLineEdit()
         self.barcode = QLineEdit()
@@ -118,6 +133,10 @@ class ProductEditDialog(QDialog):
         self.markup.setRange(0, 100000)
         self.markup.setDecimals(2)
         self.markup.setSuffix(" %")
+        # No steppers (type the %), so it matches the price fields and avoids the
+        # unstyled double-spin arrows that look out of place in the native look.
+        self.markup.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.markup.setToolTip("Leave at 0 to type the sale price manually")
         # When markup > 0 the sale price is derived from cost; recompute live.
         self.purchase_price.valueChanged.connect(self._recompute_sale)
         self.markup.valueChanged.connect(self._recompute_sale)
@@ -168,37 +187,65 @@ class ProductEditDialog(QDialog):
         self.name.textChanged.connect(lambda: self._dup_timer.start())
         self.pack_size.textChanged.connect(lambda: self._dup_timer.start())
 
-        form.addRow("Name *", self.name)
-        form.addRow("", self.name_preview)
-        form.addRow("", self.dup_warn)
-        form.addRow("Barcode", self.barcode)
-        form.addRow("Brand", brand_row)
-        form.addRow("Category", cat_row)
-        form.addRow("Unit type", self.unit_type)
-        form.addRow("Series", self.series)
-        form.addRow("Pack size", self.pack_size)
-        form.addRow("Units / carton", self.units_per_carton)
-        form.addRow("Purchase price", self.purchase_price)
-        form.addRow("Markup % (0 = manual)", self.markup)
-        form.addRow("Sale price", self.sale_price)
-        form.addRow("Margin", self.margin_lbl)
-        form.addRow("Opening stock", stock_box)
-        form.addRow("", self.stock_hint)
-        form.addRow("Min stock level", self.min_stock)
-        body.addLayout(form)
+        self.name_preview.setObjectName("Hint")
+        self.stock_hint.setObjectName("Hint")
+
+        # One grid drives BOTH columns, so every left row lines up exactly with
+        # the right row beside it (col 0/1 = left label/field, col 2 = gutter,
+        # col 3/4 = right label/field). Name spans the full width on top.
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(9)
+        grid.setColumnMinimumWidth(2, 40)      # gutter between the two columns
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(4, 1)
+
+        r = 0
+        grid.addWidget(self._lbl("Name *"), r, 0, Qt.AlignRight | Qt.AlignVCenter)
+        grid.addWidget(self.name, r, 1, 1, 4)
+        r += 1
+        grid.addWidget(self.name_preview, r, 1, 1, 4)
+        r += 1
+        grid.addWidget(self.dup_warn, r, 1, 1, 4)
+        r += 1
+
+        # Grouping headers (identity on the left, money/stock on the right).
+        grid.addWidget(self._section("Product details"), r, 0, 1, 2)
+        grid.addWidget(self._section("Pricing & stock"), r, 3, 1, 2)
+        r += 1
+
+        # (left label, left field, right label, right field) per row.
+        rows = [
+            ("Barcode", self.barcode, "Purchase price", self.purchase_price),
+            ("Brand", brand_row, "Markup %", self.markup),
+            ("Category", cat_row, "Sale price", self.sale_price),
+            ("Unit type", self.unit_type, "Margin", self.margin_lbl),
+            ("Series", self.series, "Opening stock", stock_box),
+            ("Pack size", self.pack_size, "", self.stock_hint),
+            ("Units / carton", self.units_per_carton, "Min stock level", self.min_stock),
+        ]
+        for lt, lw, rt, rw in rows:
+            grid.addWidget(self._lbl(lt), r, 0, Qt.AlignRight | Qt.AlignVCenter)
+            grid.addWidget(lw, r, 1)
+            if rt:
+                grid.addWidget(self._lbl(rt), r, 3, Qt.AlignRight | Qt.AlignVCenter)
+            if rw is not None:
+                grid.addWidget(rw, r, 4)
+            r += 1
+
+        body.addLayout(grid)
         self._update_stock()
 
         self.bc_warn = QLabel("")
         self.bc_warn.setStyleSheet("color: #b00020;")
         self.bc_warn.setVisible(False)
         body.addWidget(self.bc_warn)
-        body.addStretch(1)
+        body.addSpacing(4)
 
-        root.addWidget(scroll, 1)
-
-        # actions — pinned below the scroll area, always visible
+        # actions — inside the scoped panel so they share the native look; Save
+        # is the one accent-coloured primary action.
         actions = QHBoxLayout()
-        actions.setContentsMargins(22, 12, 22, 22)
+        actions.setContentsMargins(0, 2, 0, 0)
         cancel = QPushButton("Cancel")
         cancel.setObjectName("Secondary")
         cancel.clicked.connect(self._close)
@@ -210,16 +257,24 @@ class ProductEditDialog(QDialog):
             add_more.clicked.connect(lambda: self._save(add_another=True))
             actions.addWidget(add_more)
         save = QPushButton("Save")
+        save.setObjectName("Primary")
+        save.setDefault(True)
         save.clicked.connect(lambda: self._save())
         actions.addWidget(save)
-        root.addLayout(actions)
+        body.addLayout(actions)
+        # Any slack from the window being a touch taller than the form collects
+        # below the buttons (clean bottom padding), never between the rows.
+        body.addStretch(1)
 
-        # Cap the dialog to the available screen height so a form taller than
-        # the screen scrolls inside the dialog instead of the dialog (and its
-        # buttons) extending past the screen edges.
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            self.setMaximumHeight(int(screen.availableGeometry().height() * 0.92))
+    @staticmethod
+    def _lbl(text: str) -> QLabel:
+        return QLabel(text)
+
+    @staticmethod
+    def _section(text: str) -> QLabel:
+        lbl = QLabel(text.upper())
+        lbl.setObjectName("Section")
+        return lbl
 
     def _combo_with_add(self, combo: QComboBox, on_add) -> QWidget:
         w = QWidget()

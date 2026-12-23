@@ -15,22 +15,23 @@ Saving records the purchase and increases each product's stock atomically
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QDate, QEvent, QStringListModel, Qt
+from PySide6.QtCore import QDate, QEvent, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDateEdit, QDialog,
+    QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
     QDoubleSpinBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ..controllers.purchase_controller import PurchaseController
 from ..core import money
+from .entry_common import ProductEntryMixin, fill_cart, type_ahead, units_per_carton
 from .product_picker_dialog import ProductPickerDialog
 
 CART_COLS = ["Product", "Qty", "Unit cost/pc", "Disc", "Line total", ""]
 
 
-class NewPurchaseDialog(QDialog):
+class NewPurchaseDialog(ProductEntryMixin, QDialog):
     def __init__(self, controller: PurchaseController) -> None:
         super().__init__()
         self.controller = controller
@@ -137,13 +138,7 @@ class NewPurchaseDialog(QDialog):
         entry.setColumnStretch(5, 1)
         self.prod = QLineEdit()
         self.prod.setPlaceholderText("Type product name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self._suggest.setMaxVisibleItems(10)
-        self.prod.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._on_pick)
+        self._suggest = type_ahead(self, self.prod, self._on_pick)
         prod_row = QHBoxLayout()
         prod_row.setContentsMargins(0, 0, 0, 0)
         prod_row.addWidget(self.prod, 1)
@@ -325,23 +320,6 @@ class NewPurchaseDialog(QDialog):
         self.prod.setFocus()
 
     # -- product lookup ----------------------------------------------
-    def _refresh_products(self) -> None:
-        try:
-            rows = self.controller.search_products("", 100000)
-        except TypeError:
-            rows = self.controller.search_products("")
-        self._name_index = {}
-        names: list[str] = []
-        for p in rows:
-            key = (p["name"] or "").lower()
-            if key and key not in self._name_index:
-                self._name_index[key] = p
-                names.append(p["name"])
-        self._suggest.setModel(QStringListModel(names, self._suggest))
-
-    def _current_product(self) -> dict | None:
-        return self._name_index.get(self.prod.text().strip().lower())
-
     def _browse_product(self) -> None:
         picker = ProductPickerDialog(self.controller.search_products, self.controller.fmt)
         if picker.exec() and picker.selected:
@@ -368,31 +346,12 @@ class NewPurchaseDialog(QDialog):
         """Set the cost field to the product's purchase price for the CURRENT unit
         (per piece, or per carton = piece cost × units-per-carton) and relabel it."""
         p = p or self._current_product()
-        carton = self.unit.currentData() == "carton"
+        carton = self._is_carton()
         self._cost_label.setText("Unit cost/carton" if carton else "Unit cost/pc")
         if not p:
             return
-        upc = max(1, int(p.get("units_per_carton") or 1))
         piece = float(p.get("purchase_price_minor") or 0) / self._minor_units
-        self.cost.setValue(piece * upc if carton else piece)
-
-    def _pieces(self) -> int:
-        entered = int(self.qty.value())
-        if self.unit.currentData() == "carton":
-            p = self._current_product()
-            upc = max(1, int((p or {}).get("units_per_carton") or 1))
-            return entered * upc
-        return entered
-
-    def _update_unit_hint(self) -> None:
-        p = self._current_product()
-        upc = int((p or {}).get("units_per_carton") or 1)
-        if upc > 1:
-            self.unit_hint.setText(f"1 carton = {upc} pcs")
-        elif self.unit.currentData() == "carton":
-            self.unit_hint.setText("(not sold in cartons)")
-        else:
-            self.unit_hint.setText("")
+        self.cost.setValue(piece * units_per_carton(p) if carton else piece)
 
     # -- keyboard flow ------------------------------------------------
     def eventFilter(self, obj, event):  # noqa: N802 (Qt signature)
@@ -448,19 +407,13 @@ class NewPurchaseDialog(QDialog):
             self.qty.setFocus()
             return
         disc_minor = money.to_minor(self.line_disc.value(), self._minor_units)
-        carton = self.unit.currentData() == "carton"
-        if carton:
-            # the cost field holds the price PER CARTON. Store a per-piece cost
-            # (stock + line totals stay piece-based), rounding UP and absorbing the
-            # paisa remainder into the line discount so the LINE TOTAL equals
-            # exactly cartons * carton cost (e.g. 26,904 / 12 doesn't divide evenly).
-            entered = int(self.qty.value())
-            upc = max(1, int(p.get("units_per_carton") or 1))
-            carton_minor = money.to_minor(self.cost.value(), self._minor_units)
-            cost_minor = -(-carton_minor // upc)          # ceil division
-            disc_minor += qty * cost_minor - entered * carton_minor
-        else:
-            cost_minor = money.to_minor(self.cost.value(), self._minor_units)
+        cost_minor = money.to_minor(self.cost.value(), self._minor_units)
+        if self._is_carton():
+            # the cost field holds the price PER CARTON; the paisa remainder joins
+            # the line discount so the line total is exactly cartons * carton cost
+            qty, cost_minor, remainder = money.split_carton_price(
+                cost_minor, units_per_carton(p), int(self.qty.value()))
+            disc_minor += remainder
         gross = qty * cost_minor
         if disc_minor > gross:
             QMessageBox.information(self, "Discount too high",
@@ -489,29 +442,12 @@ class NewPurchaseDialog(QDialog):
         self.line_disc.setValue(0)
         self.prod.setFocus()
 
-    def _autosize(self) -> None:
-        """The cart height is fixed to _VISIBLE_ROWS (set in showEvent) and scrolls
-        internally past that, so nothing to resize here; kept so callers don't need
-        to know."""
-        return
-
     def _render_cart(self) -> None:
-        self.table.setRowCount(len(self._cart))
-        for r, ln in enumerate(self._cart):
-            line_total = ln["qty"] * ln["cost_minor"] - ln["disc_minor"]
-            cells = [ln["name"], str(ln["qty"]),
-                     self.controller.fmt(ln["cost_minor"]),
-                     ("− " + self.controller.fmt(ln["disc_minor"])) if ln["disc_minor"] else "—",
-                     self.controller.fmt(line_total), "✕"]
-            for c, val in enumerate(cells):
-                item = QTableWidgetItem(val)
-                if c in (1, 2, 3, 4):
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 5:
-                    item.setTextAlignment(Qt.AlignCenter)
-                    item.setForeground(Qt.red)
-                self.table.setItem(r, c, item)
-        self._autosize()
+        fill_cart(self.table, [
+            [ln["name"], str(ln["qty"]), self.controller.fmt(ln["cost_minor"]),
+             ("− " + self.controller.fmt(ln["disc_minor"])) if ln["disc_minor"] else "—",
+             self.controller.fmt(ln["qty"] * ln["cost_minor"] - ln["disc_minor"])]
+            for ln in self._cart])
 
     def _on_cart_cell(self, row: int, col: int) -> None:
         if col == len(CART_COLS) - 1 and 0 <= row < len(self._cart):

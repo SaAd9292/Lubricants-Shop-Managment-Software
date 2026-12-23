@@ -10,13 +10,13 @@ import json
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QVBoxLayout, QWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
 from ..ui.widgets import DataTable
+from .list_common import PagedListMixin
 
-PAGE_SIZE = 50
 COLUMNS = ["When", "User", "Action", "Item", "Details"]
 
 
@@ -32,13 +32,14 @@ def _fmt_details(raw: str | None) -> str:
     return str(data)
 
 
-class AuditView(QWidget):
+class AuditView(PagedListMixin, QWidget):
+    page_size = 50
+    row_noun = "entries"
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
         self.audit = ctx.audit
-        self._page = 0
-        self._total = 0
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(200)
@@ -83,31 +84,14 @@ class AuditView(QWidget):
 
         footer = QHBoxLayout()
         footer.addStretch(1)
-        self.prev_btn = self._nav_btn("‹ Prev", self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = self._nav_btn("Next ›", self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
-    def _nav_btn(self, text, slot):
-        from PySide6.QtWidgets import QPushButton
-        b = QPushButton(text)
-        b.setObjectName("Secondary")
-        b.clicked.connect(slot)
-        return b
-
     # -- data ---------------------------------------------------------
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
-
     def _reload(self) -> None:
         result = self.audit.list_logs(
             search=self.search.text(), action=self.f_action.currentData(),
-            limit=PAGE_SIZE, offset=self._page * PAGE_SIZE)
+            limit=self.page_size, offset=self._page * self.page_size)
         self._total = result["total"]
         rows = result["rows"]
         self.table.setRowCount(len(rows))
@@ -123,19 +107,5 @@ class AuditView(QWidget):
                 _fmt_details(a.get("details")),
             ]
             for c, val in enumerate(values):
-                from PySide6.QtWidgets import QTableWidgetItem
                 self.table.setItem(r, c, QTableWidgetItem(val))
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(f"Page {self._page + 1} of {pages}   ({self._total} entries)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
+        self._update_pagination()

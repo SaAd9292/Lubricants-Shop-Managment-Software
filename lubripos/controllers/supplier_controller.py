@@ -4,29 +4,18 @@ from __future__ import annotations
 from typing import Any
 
 from ..app_context import AppContext
-from ..core import money
-from ..core.exceptions import LubriPosError
-from ..core.logging_config import get_logger
-from ..core.session import current_session
 from ..services.supplier_service import SupplierService
+from .base_controller import BaseController
 
-log = get_logger(__name__)
 
+class SupplierController(BaseController):
+    _subject = "Supplier"
 
-class SupplierController:
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.suppliers = SupplierService(ctx.db, ctx.audit)
 
     # reads
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(int(minor or 0), sym, mu)
-
     def list(self, **kwargs) -> dict[str, Any]:
         return self.suppliers.list_suppliers(**kwargs)
 
@@ -37,9 +26,8 @@ class SupplierController:
     def save(self, form: dict[str, Any], supplier_id: int | None = None):
         # opening balance is entered in rupees -> convert to integer minor units
         if "opening_debt" in form:
-            _, mu = self.currency()
             form = dict(form)
-            form["opening_debt_minor"] = money.to_minor(form.pop("opening_debt") or 0, mu)
+            form["opening_debt_minor"] = self.to_minor(form.pop("opening_debt") or 0)
 
         def op(uid):
             if supplier_id is None:
@@ -62,14 +50,3 @@ class SupplierController:
         return self._guarded(
             lambda uid: self.suppliers.delete(supplier_id, user_id=uid) or supplier_id,
             "record.delete")
-
-    def _guarded(self, op, perm: str | None = None):
-        try:
-            user = (current_session.require_permission(perm) if perm
-                    else current_session.require_role("admin"))
-            return True, "ok", op(user.id)
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Supplier operation failed")
-            return False, f"Unexpected error: {exc}", None

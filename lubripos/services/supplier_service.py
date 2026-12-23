@@ -23,6 +23,34 @@ _SORT_COLUMNS = {
 _EDITABLE = {"name", "phone", "address", "notes", "opening_debt_minor"}
 
 
+def supplier_balance_sql(opening: str, sid: str) -> str:
+    """SINGLE source of truth for a supplier's current balance owed (what WE owe
+    the supplier), as a SQL scalar expression. Every read that shows a supplier
+    balance (the Suppliers list here, the Payables list and the supplier ledger in
+    payable_service) uses this one expression so they can never drift apart, the
+    way customer balances share customer_service._balance_owed_sql.
+
+      balance = opening debt (carried in from paper)
+              + unpaid purchases (total - paid at purchase)    -> we owe more
+              - later supplier payments                         -> we owe less
+              - purchase returns / debit notes                  -> we owe less
+
+    `opening` is the SQL for the opening-balance column and `sid` the SQL that
+    identifies the supplier in a correlated sub-query. Both are INTERNAL,
+    hard-coded SQL fragments (never user input), so interpolating them here is
+    not an injection surface.
+    """
+    return (
+        f"({opening} "
+        f"+ COALESCE((SELECT SUM(total_minor - amount_paid_minor) FROM purchases "
+        f"WHERE supplier_id = {sid}),0) "
+        f"- COALESCE((SELECT SUM(amount_minor) FROM supplier_payments "
+        f"WHERE supplier_id = {sid}),0) "
+        f"- COALESCE((SELECT SUM(total_minor) FROM purchase_returns "
+        f"WHERE supplier_id = {sid}),0))"
+    )
+
+
 class SupplierService:
     def __init__(self, db: Database, audit: AuditService | None = None) -> None:
         self.db = db
@@ -53,12 +81,9 @@ class SupplierService:
         total = self.db.query_one(
             f"SELECT COUNT(*) AS n FROM suppliers {where}", tuple(params)
         )["n"]
-        # balance owed to a supplier = opening debt + unpaid purchases - payments
-        bal = ("(COALESCE(s.opening_debt_minor,0) "
-               "+ COALESCE((SELECT SUM(total_minor - amount_paid_minor) FROM purchases "
-               "WHERE supplier_id = s.id),0) "
-               "- COALESCE((SELECT SUM(amount_minor) FROM supplier_payments "
-               "WHERE supplier_id = s.id),0)) AS balance_owed")
+        # balance owed: single source of truth, includes purchase returns
+        # (debit notes) so this matches the Payables list and the ledger dialog.
+        bal = supplier_balance_sql("s.opening_debt_minor", "s.id") + " AS balance_owed"
         rows = self.db.query(
             f"SELECT s.*, (SELECT COUNT(*) FROM purchases p WHERE p.supplier_id = s.id) "
             f"AS purchase_count, {bal} FROM suppliers s {where} "

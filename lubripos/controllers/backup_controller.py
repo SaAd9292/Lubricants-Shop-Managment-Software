@@ -4,16 +4,15 @@ from __future__ import annotations
 from typing import Any
 
 from ..app_context import AppContext
-from ..core.exceptions import LubriPosError
-from ..core.logging_config import get_logger
-from ..core.session import current_session
-
-log = get_logger(__name__)
+from .base_controller import BaseController
 
 
-class BackupController:
+class BackupController(BaseController):
+    _subject = "Backup"
+    _error_prefix = "Error"
+
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.backup = ctx.backup
 
     def backup_dir(self) -> str:
@@ -35,13 +34,3 @@ class BackupController:
 
     def delete(self, path: str):
         return self._guarded(lambda uid: self.backup.delete_backup(path, user_id=uid))
-
-    def _guarded(self, op):
-        try:
-            user = current_session.require_role("admin")
-            return True, "ok", op(user.id)
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Backup operation failed")
-            return False, f"Error: {exc}", None

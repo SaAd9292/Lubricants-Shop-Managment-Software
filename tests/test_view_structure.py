@@ -29,14 +29,22 @@ def check(c, label):
 
 
 def class_methods(path: Path, cls: str) -> set[str]:
+    """Methods of `cls`, including those from shared base classes in views/."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported = {a.name: VIEWS / f"{n.module}.py" for n in tree.body
+                if isinstance(n, ast.ImportFrom) and n.level == 1 and n.module
+                for a in n.names}
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == cls:
-            return {m.name for m in node.body if isinstance(m, ast.FunctionDef)}
+            found = {m.name for m in node.body if isinstance(m, ast.FunctionDef)}
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    found |= class_methods(imported.get(base.id, path), base.id)
+            return found
     return set()
 
 
-# (file, class, [methods that MUST be defined directly on that class])
+# (file, class, [methods that MUST exist on that class or a shared base of it])
 EXPECTED = [
     ("returns_view.py", "ReturnsView",
      ["_build_ui", "_fetch", "_process", "_no_receipt_return",
@@ -54,7 +62,11 @@ EXPECTED = [
       "_export"]),
     ("supplier_payments_dialog.py", "SupplierPaymentEditDialog",
      ["values", "_on_accept"]),
-    ("pos_view.py", "_PartialPayDialog", ["values"]),
+    ("pos_view.py", "POSView",
+     ["_build_ui", "showEvent", "hideEvent", "eventFilter", "_advance",
+      "_handle_scan", "_add_scanned", "_picked_date", "_set_today", "_add_line", "_render_cart", "_on_cell",
+      "_save", "_reset", "_refresh_products", "_refresh_customers",
+      "_update_totals", "_update_cust_balance", "_on_method_changed"]),
     ("day_close_widget.py", "DayCloseWidget",
      ["render", "_add_section", "_fill_table"]),
     ("expenses_view.py", "ExpensesView",
@@ -66,6 +78,12 @@ EXPECTED = [
      ["_on_add_another", "values"]),
     ("purchases_view.py", "PurchaseEditDialog", ["values", "_recompute"]),
     ("payables_view.py", "LedgerDialog", ["_reload", "_on_toggle"]),
+    ("backdate_entry_view.py", "BackdateEntryView",
+     ["_build_ui", "eventFilter", "_advance", "_add_line", "_render_cart", "_on_cell",
+      "_save", "_reset", "_refresh_products", "_refresh_customers",
+      "_update_totals", "_update_cust_balance", "_on_method_changed"]),
+    ("sales_view.py", "SalesView",
+     ["_reload", "_prev", "_next", "_update_pagination", "_selected_id"]),
     ("new_purchase_dialog.py", "NewPurchaseDialog",
      ["_build_ui", "_refresh_products", "_on_pick", "_pieces", "_update_unit_hint",
       "eventFilter", "_add_line", "_render_cart", "_recompute", "_update_credit",

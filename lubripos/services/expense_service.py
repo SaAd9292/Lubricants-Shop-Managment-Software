@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, where_sql
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -60,20 +60,14 @@ class ExpenseService:
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
-        clauses, params = [], []
+        clauses, params = date_range("e.expense_date", date_from, date_to)
         if search:
             clauses.append("e.description LIKE ?")
             params.append(f"%{search.strip()}%")
         if category:
             clauses.append("e.category = ?")
             params.append(category)
-        if date_from:
-            clauses.append("e.expense_date >= ?")
-            params.append(date_from)
-        if date_to:
-            clauses.append("e.expense_date <= ?")
-            params.append(date_to + " 23:59:59")
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = where_sql(clauses)
 
         total = self.db.query_one(
             f"SELECT COUNT(*) AS n FROM expenses e {where}", tuple(params)

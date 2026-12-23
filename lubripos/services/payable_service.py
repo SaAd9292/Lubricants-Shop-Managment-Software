@@ -5,7 +5,9 @@ Money model (all INTEGER minor units):
   * Every purchase is a liability of `purchases.total_minor`.
   * `purchases.amount_paid_minor` is what was paid AT purchase time.
   * `supplier_payments` records payments made LATER.
-  * balance(supplier) = SUM(total_minor - amount_paid_minor) - SUM(payments)
+  * `purchase_returns` (debit notes) lower what is owed, like a payment.
+  * balance = opening + purchases - paid at purchase - payments - returns
+    (the formula lives in supplier_service.supplier_balance_sql)
 
 Payables are intentionally NOT part of the P&L reports: buying stock is not an
 expense (it becomes COGS when the item sells) and paying a supplier is a cash
@@ -15,13 +17,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, midday_timestamp, where_sql
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
 from .audit_service import AuditService
+from .supplier_service import supplier_balance_sql
 
 log = get_logger(__name__)
+
+
+def _supplier_range(supplier_id: int, col: str, date_from: str | None,
+                    date_to: str | None) -> tuple[str, list[Any]]:
+    """WHERE body + params for one supplier's rows within the period."""
+    conds, params = date_range(col, date_from, date_to)
+    return " AND ".join(["supplier_id = ?", *conds]), [supplier_id, *params]
 
 
 class PayableService:
@@ -43,11 +53,10 @@ class PayableService:
         rows = self.db.query(
             f"""
             SELECT s.id, s.name, s.phone,
-                   COALESCE(s.opening_debt_minor, 0) AS opening,
+                   {supplier_balance_sql("s.opening_debt_minor", "s.id")} AS balance,
                    COALESCE(pu.purchased, 0)  AS purchased,
                    COALESCE(pu.paid_at, 0)    AS paid_at_purchase,
-                   COALESCE(pm.paid_later, 0) AS paid_later,
-                   COALESCE(pr.returned, 0)   AS returned
+                   COALESCE(pm.paid_later, 0) AS paid_later
             FROM suppliers s
             LEFT JOIN (SELECT supplier_id,
                               SUM(total_minor)       AS purchased,
@@ -57,9 +66,6 @@ class PayableService:
             LEFT JOIN (SELECT supplier_id, SUM(amount_minor) AS paid_later
                        FROM supplier_payments GROUP BY supplier_id) pm
                    ON pm.supplier_id = s.id
-            LEFT JOIN (SELECT supplier_id, SUM(total_minor) AS returned
-                       FROM purchase_returns WHERE supplier_id IS NOT NULL
-                       GROUP BY supplier_id) pr ON pr.supplier_id = s.id
             {where}
             ORDER BY s.name COLLATE NOCASE
             """,
@@ -69,8 +75,7 @@ class PayableService:
         for r in rows:
             r = dict(r)
             paid = r["paid_at_purchase"] + r["paid_later"]
-            # a purchase return (debit note) lowers what we owe, like a payment
-            balance = r["opening"] + r["purchased"] - paid - r["returned"]
+            balance = r["balance"]
             if only_outstanding and balance <= 0:
                 continue
             out.append({"id": r["id"], "name": r["name"], "phone": r["phone"],
@@ -79,11 +84,6 @@ class PayableService:
         out.sort(key=lambda x: x["balance"], reverse=True)
         total_balance = sum(x["balance"] for x in out)
         return {"rows": out, "total_balance": total_balance}
-
-    def total_outstanding(self) -> int:
-        """Sum of positive balances across all suppliers (for the dashboard)."""
-        return sum(max(0, r["balance"])
-                   for r in self.list_payables()["rows"])
 
     def supplier_ledger(self, supplier_id: int, *, date_from: str | None = None,
                         date_to: str | None = None) -> dict[str, Any]:
@@ -105,15 +105,7 @@ class PayableService:
         if not sup:
             raise NotFoundError(f"Supplier {supplier_id} not found")
 
-        def _range(col):
-            conds, params = ["supplier_id = ?"], [supplier_id]
-            if date_from:
-                conds.append(f"substr({col},1,10) >= ?"); params.append(date_from[:10])
-            if date_to:
-                conds.append(f"substr({col},1,10) <= ?"); params.append(date_to[:10])
-            return " AND ".join(conds), params
-
-        pw, pp = _range("purchase_date")
+        pw, pp = _supplier_range(supplier_id, "purchase_date", date_from, date_to)
         purchases = [dict(r) for r in self.db.query(
             f"""SELECT id, substr(purchase_date,1,10) AS date,
                   COALESCE(supplier_invoice_no,'') AS invoice,
@@ -121,13 +113,13 @@ class PayableService:
                   (total_minor - amount_paid_minor) AS credit
                FROM purchases WHERE {pw}
                ORDER BY purchase_date DESC, id DESC""", tuple(pp))]
-        mw, mp = _range("payment_date")
+        mw, mp = _supplier_range(supplier_id, "payment_date", date_from, date_to)
         payments = [dict(r) for r in self.db.query(
             f"""SELECT id, substr(payment_date,1,10) AS date, amount_minor AS amount,
                   COALESCE(method,'') AS method, COALESCE(notes,'') AS notes
                FROM supplier_payments WHERE {mw}
                ORDER BY payment_date DESC, id DESC""", tuple(mp))]
-        rw, rp = _range("return_date")
+        rw, rp = _supplier_range(supplier_id, "return_date", date_from, date_to)
         returns = [dict(r) for r in self.db.query(
             f"""SELECT id, substr(return_date,1,10) AS date, total_minor AS amount,
                   COALESCE(notes,'') AS notes
@@ -141,16 +133,9 @@ class PayableService:
 
         # TRUE current balance across all time (unaffected by the date filter)
         opening = sup["opening"]
-        all_purch = self.db.query_one(
-            "SELECT COALESCE(SUM(total_minor),0) t, COALESCE(SUM(amount_paid_minor),0) p "
-            "FROM purchases WHERE supplier_id = ?", (supplier_id,))
-        all_pay = self.db.query_one(
-            "SELECT COALESCE(SUM(amount_minor),0) a FROM supplier_payments "
-            "WHERE supplier_id = ?", (supplier_id,))["a"]
-        all_ret = self.db.query_one(
-            "SELECT COALESCE(SUM(total_minor),0) a FROM purchase_returns "
-            "WHERE supplier_id = ?", (supplier_id,))["a"]
-        balance = opening + all_purch["t"] - all_purch["p"] - all_pay - all_ret
+        balance = self.db.query_one(
+            f"SELECT {supplier_balance_sql('s.opening_debt_minor', 's.id')} AS b "
+            "FROM suppliers s WHERE s.id = ?", (supplier_id,))["b"]
 
         # balance brought forward: record opening + all activity before date_from
         brought_forward = opening
@@ -186,16 +171,8 @@ class PayableService:
         period with a running balance owed. `purchased` raises what we owe;
         `paid` (paid at purchase, later payments, returns/debit notes) lowers it.
         Each row keeps `kind` + `id` so the screen can open the source record."""
-        def _range(col):
-            conds, params = ["supplier_id = ?"], [supplier_id]
-            if date_from:
-                conds.append(f"substr({col},1,10) >= ?"); params.append(date_from[:10])
-            if date_to:
-                conds.append(f"substr({col},1,10) <= ?"); params.append(date_to[:10])
-            return " AND ".join(conds), params
-
         moves: list[tuple[str, int, dict[str, Any]]] = []
-        w, p = _range("purchase_date")
+        w, p = _supplier_range(supplier_id, "purchase_date", date_from, date_to)
         for r in self.db.query(
                 f"""SELECT id, purchase_date AS ts, COALESCE(supplier_invoice_no,'') AS inv,
                       total_minor AS total, amount_paid_minor AS paid_at,
@@ -209,7 +186,7 @@ class PayableService:
                 "kind": "purchase", "id": r["id"], "details": details,
                 "notes": r["notes"], "purchased": r["total"],
                 "paid": r["paid_at"] or None}))
-        w, p = _range("payment_date")
+        w, p = _supplier_range(supplier_id, "payment_date", date_from, date_to)
         for r in self.db.query(
                 f"""SELECT id, payment_date AS ts, amount_minor AS amount,
                       COALESCE(method,'Cash') AS method, COALESCE(notes,'') AS notes
@@ -217,7 +194,7 @@ class PayableService:
             moves.append((r["ts"] or "", 1, {
                 "kind": "payment", "id": r["id"], "details": f"Payment ({r['method']})",
                 "notes": r["notes"], "purchased": None, "paid": r["amount"]}))
-        w, p = _range("return_date")
+        w, p = _supplier_range(supplier_id, "return_date", date_from, date_to)
         for r in self.db.query(
                 f"""SELECT id, return_date AS ts, total_minor AS amount,
                       COALESCE(notes,'') AS notes
@@ -240,12 +217,8 @@ class PayableService:
                       date_to: str | None = None) -> dict[str, Any]:
         """Every payment made to suppliers, newest first, optionally within a
         date range (inclusive, by date part). Returns {rows, total}."""
-        conds, params = [], []
-        if date_from:
-            conds.append("substr(sp.payment_date,1,10) >= ?"); params.append(date_from[:10])
-        if date_to:
-            conds.append("substr(sp.payment_date,1,10) <= ?"); params.append(date_to[:10])
-        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        conds, params = date_range("sp.payment_date", date_from, date_to)
+        where = where_sql(conds)
         rows = [dict(r) for r in self.db.query(
             "SELECT sp.id AS id, sp.payment_date AS payment_date_full, "
             "substr(sp.payment_date,1,16) AS date, "
@@ -321,9 +294,7 @@ class PayableService:
         if payment_date is None:
             new_date = row["payment_date"]
         else:
-            pd = payment_date.strip()
-            ensure_not_future(pd, label="payment date")
-            new_date = f"{pd} 12:00:00" if len(pd) == 10 else pd
+            new_date = midday_timestamp(payment_date, label="payment date")
         self.db.execute(
             "UPDATE supplier_payments SET supplier_id=?, amount_minor=?, method=?, "
             "notes=?, payment_date=? WHERE id=?",

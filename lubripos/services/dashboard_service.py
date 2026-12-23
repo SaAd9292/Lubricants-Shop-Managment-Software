@@ -10,6 +10,7 @@ from typing import Any
 
 from ..database.connection import Database
 from .cash_service import CashService
+from .margin import returned_totals, sales_margin
 
 
 class DashboardService:
@@ -54,10 +55,7 @@ class DashboardService:
             "SELECT COALESCE(SUM(grand_total_minor),0) AS t, COUNT(*) AS n FROM sales s "
             "WHERE s.status='completed' AND " + scond, sp)
         # profit net of per-line discounts (in line_total) and bill discounts
-        line_margin = self.db.query_one(
-            "SELECT COALESCE(SUM(si.line_total_minor - si.unit_cost_minor*si.qty),0) AS t "
-            "FROM sale_items si JOIN sales s ON s.id = si.sale_id "
-            "WHERE s.status='completed' AND " + scond, sp)["t"]
+        line_margin = sales_margin(self.db, start, end)
         bill_disc = self.db.query_one(
             "SELECT COALESCE(SUM(discount_minor),0) AS d FROM sales s "
             "WHERE s.status='completed' AND " + scond, sp)["d"]
@@ -65,14 +63,8 @@ class DashboardService:
             "SELECT COALESCE(SUM(amount_minor),0) AS t FROM expenses "
             "WHERE expense_date >= ? AND expense_date <= ?", (start, end))
         # Returns in the window reduce BOTH sales and profit (by the returned
-        # margin), exactly as report_service.profit does \u2014 so the dashboard
-        # cards agree with the Profit Report instead of overstating after a return.
-        ret = self.db.query_one(
-            "SELECT COALESCE(SUM(sri.line_total_minor),0) AS rev, "
-            "COALESCE(SUM(sri.unit_cost_minor*sri.qty),0) AS cost "
-            "FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id "
-            "WHERE sr.return_date >= ? AND sr.return_date <= ?", sp)
-        ret_rev, ret_cost = ret["rev"], ret["cost"]
+        # margin), as in the Profit Report, so the cards agree with it.
+        ret_rev, ret_cost = returned_totals(self.db, start, end)
         return {"sales": sales["t"] - ret_rev, "count": sales["n"],
                 "profit": line_margin - bill_disc - (ret_rev - ret_cost),
                 "expenses": exp["t"]}

@@ -6,31 +6,25 @@ row to edit; the toolbar adds / edits / adjusts stock / removes / restores.
 """
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-from pathlib import Path
-
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox,
-    QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTableWidgetItem, QVBoxLayout, QWidget,
+    QDoubleSpinBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QSpinBox, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
 from ..core.packs import fmt_packs
 from ..ui.widgets import DataTable
 from ..controllers.product_controller import ProductController
-from ..reports.report_exporter import to_pdf, to_xlsx
 from ..services.column_presets import ColumnPresetStore
 from .column_select_dialog import ColumnSelectDialog
 from .product_edit_dialog import ProductEditDialog
 from .security_prompt import require_admin_password
 from .stock_adjust_dialog import StockAdjustDialog
+from .list_common import PagedListMixin, export_report
 
-PAGE_SIZE = 25
 
 # (header label, sort key, is_money, is_numeric)
 COLUMNS = [
@@ -61,7 +55,7 @@ def _margin_text(cost_minor: int, sale_minor: int) -> str:
     return f"{(sale_minor - cost_minor) / cost_minor * 100:g} %"
 
 
-class ProductsView(QWidget):
+class ProductsView(PagedListMixin, QWidget):
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
@@ -70,8 +64,6 @@ class ProductsView(QWidget):
         self._decimals = max(0, len(str(self._minor_units)) - 1)
         self._edit_prices = False
         self._undo = None          # (label, callable) for the single-level Undo
-        self._page = 0
-        self._total = 0
         self._sort_by = "sort_order"   # products default to the shop's custom order
         self._sort_dir = "asc"
         self._debounce = QTimer(self)
@@ -182,7 +174,8 @@ class ProductsView(QWidget):
         self._col_widths = [60, 130, 100, 130, 240, 70, 75, 110, 95, 95, 80, 110, 90]
         for _c, _w in enumerate(self._col_widths):
             self.table.setColumnWidth(_c, _w)
-        hdr.sectionClicked.connect(self._on_sort)
+        hdr.sectionClicked.connect(
+            lambda col: self._toggle_sort(COLUMNS[col][1]))
         self.table.doubleClicked.connect(lambda: self._edit_selected())
         root.addWidget(self.table, 1)
 
@@ -215,17 +208,7 @@ class ProductsView(QWidget):
         footer.addWidget(self.undo_btn)
         footer.addStretch(1)
 
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     _NAME_COL = 4
@@ -307,22 +290,7 @@ class ProductsView(QWidget):
         report = {"key": "products", "title": "Product List",
                   "subtitle": f"{scope} · {len(products)} item(s)",
                   "columns": columns, "rows": rows, "orientation": orientation}
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            if fmt == "xlsx":
-                suggested = str(Path.home() / f"products_{stamp}.xlsx")
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self, "Save products as", suggested, "Excel files (*.xlsx)")
-                if not chosen:
-                    return
-                path = to_xlsx(report, company, chosen)
-                QMessageBox.information(self, "Exported", f"Saved to:\n{path}")
-            else:  # pdf -> open for printing
-                path = to_pdf(report, company, os.path.join(
-                    tempfile.gettempdir(), f"products_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
+        export_report(self, report, company, fmt, "products", "products")
 
     def _fill_filter(self, combo: QComboBox, all_label: str, items: list[dict]) -> None:
         combo.clear()
@@ -338,10 +306,6 @@ class ProductsView(QWidget):
     def _on_scope_changed(self, _checked: bool = False) -> None:
         self._sync_action_label()
         self._reset_and_reload()
-
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
 
     def show_negative_only(self) -> None:
         """Focus the list on negative-stock items only (used when the dashboard's
@@ -368,8 +332,8 @@ class ProductsView(QWidget):
             has_barcode=self.f_barcode.currentData(),
             sort_by=self._sort_by,
             sort_dir=self._sort_dir,
-            limit=PAGE_SIZE,
-            offset=self._page * PAGE_SIZE,
+            limit=self.page_size,
+            offset=self._page * self.page_size,
         )
         self._total = result["total"]
         self._populate(result["rows"])
@@ -536,46 +500,9 @@ class ProductsView(QWidget):
         if not ok:
             QMessageBox.warning(self, "Could not undo", msg)
 
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(
-            f"Page {self._page + 1} of {pages}   ({self._total} items)"
-        )
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
     # -- pagination ---------------------------------------------------
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
     # -- sorting ------------------------------------------------------
-    def _on_sort(self, col: int) -> None:
-        key = COLUMNS[col][1]
-        if not key:
-            return
-        if self._sort_by == key:
-            self._sort_dir = "desc" if self._sort_dir == "asc" else "asc"
-        else:
-            self._sort_by = key
-            self._sort_dir = "asc"
-        self._page = 0
-        self._reload()
-
     # -- row helpers --------------------------------------------------
-    def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
-
     # -- actions ------------------------------------------------------
     def _add(self) -> None:
         dlg = ProductEditDialog(self.controller)

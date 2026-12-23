@@ -62,5 +62,26 @@ def apply_markup(cost_minor: int, markup_bps: int, round_to_minor: int = 1) -> i
     return int(units) * step
 
 
+def div_half_up(numer: int, denom: int) -> int:
+    """Exact integer division of non-negative amounts, rounding halves up. The one
+    rounding rule for splitting money (refund shares, per-unit costs); Python's
+    round() is banker's rounding on a binary float and must not be used."""
+    return (numer + denom // 2) // denom
+
+
+def split_carton_price(carton_minor: int, units_per_carton: int,
+                       cartons: int) -> tuple[int, int, int]:
+    """Turn a price PER CARTON into (qty_pieces, piece_price_minor,
+    line_discount_minor).
+
+    Stock and line totals are kept in pieces, but a carton price rarely divides
+    evenly (e.g. 39,500 / 24). The piece price is rounded UP and the few-paisa
+    remainder returned as a line discount, so
+    qty * piece_price - discount == cartons * carton price, exactly."""
+    qty = cartons * units_per_carton
+    piece = -(-carton_minor // units_per_carton)   # ceil
+    return qty, piece, qty * piece - cartons * carton_minor
+
+
 def _decimals(minor_units: int) -> int:
     return max(0, len(str(minor_units)) - 1)

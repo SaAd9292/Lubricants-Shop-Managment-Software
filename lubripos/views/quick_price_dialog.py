@@ -11,9 +11,9 @@ always have it); ProductController enforces that.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QStringListModel, Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QCompleter, QDialog, QDoubleSpinBox, QFormLayout,
+    QAbstractSpinBox, QDialog, QDoubleSpinBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
 )
 
@@ -21,6 +21,7 @@ from ..app_context import AppContext
 from ..controllers.product_controller import ProductController
 from ..core.session import current_session
 from ..ui.toast import show_toast
+from .entry_common import ALL_ROWS, load_type_ahead, type_ahead
 
 
 class QuickPriceDialog(QDialog):
@@ -54,12 +55,7 @@ class QuickPriceDialog(QDialog):
 
         self.prod = QLineEdit()
         self.prod.setPlaceholderText("Scan barcode or type product name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self.prod.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._resolve_by_name)
+        self._suggest = type_ahead(self, self.prod, self._resolve_by_name)
         self.prod.installEventFilter(self)
         form.addRow("Product", self.prod)
 
@@ -99,18 +95,8 @@ class QuickPriceDialog(QDialog):
 
     # -- product lookup ----------------------------------------------
     def _refresh_products(self) -> None:
-        try:
-            rows = self.controller.list(search="", limit=100000)["rows"]
-        except Exception:
-            rows = []
-        self._index = {}
-        names: list[str] = []
-        for p in rows:
-            key = (p.get("name") or "").lower()
-            if key and key not in self._index:
-                self._index[key] = p
-                names.append(p["name"])
-        self._suggest.setModel(QStringListModel(names, self._suggest))
+        self._index = load_type_ahead(
+            self._suggest, self.controller.list(search="", limit=ALL_ROWS)["rows"])
 
     def _resolve_by_name(self, text: str) -> None:
         self._take(self._index.get((text or "").strip().lower()))

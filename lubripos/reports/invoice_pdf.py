@@ -13,7 +13,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
@@ -84,7 +84,7 @@ def generate_invoice_pdf(*, sale: dict[str, Any], company: dict[str, Any],
         except Exception:
             pass
 
-    story.append(Paragraph(company.get("shop_name") or "Penguix", shop))
+    story.append(Paragraph(escape(company.get("shop_name") or "Penguix"), shop))
     bits = []
     if company.get("address"):
         bits.append(company["address"])
@@ -103,7 +103,7 @@ def generate_invoice_pdf(*, sale: dict[str, Any], company: dict[str, Any],
     if ids:
         bits.append("  |  ".join(ids))
     if bits:
-        story.append(Paragraph("<br/>".join(bits), center))
+        story.append(Paragraph("<br/>".join(escape(b) for b in bits), center))
 
     is_void = sale.get("status") == "void"
     story.append(Paragraph("INVOICE - VOID" if is_void else "INVOICE", title))
@@ -111,15 +111,15 @@ def generate_invoice_pdf(*, sale: dict[str, Any], company: dict[str, Any],
 
     story.append(Paragraph(f"<b>Invoice No:</b> {sale.get('invoice_no', '')}", small))
     story.append(Paragraph(f"<b>Date:</b> {(sale.get('sale_date') or '')[:16]}", small))
-    story.append(Paragraph(f"<b>Cashier:</b> {sale.get('cashier_name') or '-'}", small))
+    story.append(Paragraph(f"<b>Cashier:</b> {escape(sale.get('cashier_name') or '-')}", small))
     if sale.get("customer_name"):
-        story.append(Paragraph(f"<b>Customer:</b> {sale.get('customer_name')}", small))
+        story.append(Paragraph(f"<b>Customer:</b> {escape(sale['customer_name'])}", small))
     pay_txt = sale.get("payment_method") or "-"
     if sale.get("payment_account_name"):
         pay_txt += f" ({sale['payment_account_name']})"
-    story.append(Paragraph(f"<b>Payment:</b> {pay_txt}", small))
+    story.append(Paragraph(f"<b>Payment:</b> {escape(pay_txt)}", small))
     if sale.get("notes"):
-        story.append(Paragraph(f"<b>Note:</b> {_xml_escape(str(sale['notes']))}", small))
+        story.append(Paragraph(f"<b>Note:</b> {escape(str(sale['notes']))}", small))
     story.append(_rule())
 
     col_l = CONTENT_W * 0.72
@@ -139,7 +139,7 @@ def generate_invoice_pdf(*, sale: dict[str, Any], company: dict[str, Any],
         qty = it.get("qty", 0)
         unit = it.get("unit_price_minor", 0)
         ltot = it.get("line_total_minor", 0)
-        rows.append([Paragraph(name, item_b), ""])
+        rows.append([Paragraph(escape(name), item_b), ""])
         cmds.append(("SPAN", (0, r), (1, r)))
         r += 1
         rows.append([Paragraph(f"{qty} x {fmt(unit)}", item), Paragraph(fmt(ltot), item_r)])
@@ -206,7 +206,8 @@ def generate_invoice_pdf(*, sale: dict[str, Any], company: dict[str, Any],
     story.append(_rule())
     story.append(Spacer(1, 3))
     footer = ParagraphStyle("f", parent=center, fontSize=8)
-    story.append(Paragraph(company.get("invoice_footer") or "Thank you for your business!", footer))
+    story.append(Paragraph(
+        escape(company.get("invoice_footer") or "Thank you for your business!"), footer))
 
     total_h = 0.0
     for f in story:

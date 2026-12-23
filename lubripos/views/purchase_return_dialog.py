@@ -9,21 +9,22 @@ Admin-only; the Purchases page gates opening it.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QDate, QEvent, QStringListModel, Qt
+from PySide6.QtCore import QDate, QEvent, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDateEdit, QDialog,
+    QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
     QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QMessageBox, QPushButton, QSpinBox, QTableWidget,
     QVBoxLayout, QWidget,
 )
 
 from ..controllers.purchase_controller import PurchaseController
 from ..core import money
+from .entry_common import ProductEntryMixin, fill_cart, type_ahead
 
 CART_COLS = ["Product", "Qty", "Unit cost", "Line total", ""]
 
 
-class PurchaseReturnDialog(QDialog):
+class PurchaseReturnDialog(ProductEntryMixin, QDialog):
     def __init__(self, controller: PurchaseController, supplier_id: int | None = None,
                  parent=None) -> None:
         super().__init__(parent)
@@ -32,7 +33,6 @@ class PurchaseReturnDialog(QDialog):
         self._decimals = max(0, len(str(self._mu or 100)) - 1)
         self._cart: list[dict] = []          # {product_id, name, qty, unit_cost_minor}
         self._name_index: dict[str, dict] = {}
-        self.result_data: dict | None = None
         self.setWindowTitle("Return to supplier")
         self.setMinimumWidth(660)
         self._build_ui(supplier_id)
@@ -77,12 +77,7 @@ class PurchaseReturnDialog(QDialog):
         # Product type-ahead
         self.prod = QLineEdit()
         self.prod.setPlaceholderText("Type product name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self.prod.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._on_pick)
+        self._suggest = type_ahead(self, self.prod, self._on_pick)
         self.prod.installEventFilter(self)
         form.addRow("Product", self.prod)
 
@@ -160,41 +155,6 @@ class PurchaseReturnDialog(QDialog):
         self.prod.setFocus()
 
     # -- product lookup ----------------------------------------------
-    def _refresh_products(self) -> None:
-        try:
-            rows = self.controller.search_products("", 100000)
-        except TypeError:
-            rows = self.controller.search_products("")
-        self._name_index = {}
-        names: list[str] = []
-        for p in rows:
-            key = (p["name"] or "").lower()
-            if key and key not in self._name_index:
-                self._name_index[key] = p
-                names.append(p["name"])
-        self._suggest.setModel(QStringListModel(names, self._suggest))
-
-    def _current_product(self) -> dict | None:
-        return self._name_index.get(self.prod.text().strip().lower())
-
-    def _pieces(self) -> int:
-        entered = int(self.qty.value())
-        if self.unit.currentData() == "carton":
-            p = self._current_product()
-            upc = max(1, int((p or {}).get("units_per_carton") or 1))
-            return entered * upc
-        return entered
-
-    def _update_unit_hint(self) -> None:
-        p = self._current_product()
-        upc = int((p or {}).get("units_per_carton") or 1)
-        if upc > 1:
-            self.unit_hint.setText(f"1 carton = {upc} pcs")
-        elif self.unit.currentData() == "carton":
-            self.unit_hint.setText("(not sold in cartons)")
-        else:
-            self.unit_hint.setText("")
-
     def _on_pick(self, text: str) -> None:
         p = self._name_index.get((text or "").strip().lower())
         if p:
@@ -238,20 +198,10 @@ class PurchaseReturnDialog(QDialog):
         self.prod.setFocus()
 
     def _render_cart(self) -> None:
-        self.cart.setRowCount(len(self._cart))
-        for r, ln in enumerate(self._cart):
-            line_total = ln["qty"] * ln["unit_cost_minor"]
-            cells = [ln["name"], str(ln["qty"]),
-                     self.controller.fmt(ln["unit_cost_minor"]),
-                     self.controller.fmt(line_total), "✕"]
-            for c, val in enumerate(cells):
-                item = QTableWidgetItem(val)
-                if c in (1, 2, 3):
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 4:
-                    item.setTextAlignment(Qt.AlignCenter)
-                    item.setForeground(Qt.red)
-                self.cart.setItem(r, c, item)
+        fill_cart(self.cart, [
+            [ln["name"], str(ln["qty"]), self.controller.fmt(ln["unit_cost_minor"]),
+             self.controller.fmt(ln["qty"] * ln["unit_cost_minor"])]
+            for ln in self._cart])
 
     def _on_cell(self, row: int, col: int) -> None:
         if col == len(CART_COLS) - 1 and 0 <= row < len(self._cart):
@@ -291,7 +241,6 @@ class PurchaseReturnDialog(QDialog):
             return_date=self.ret_date.date().toString("yyyy-MM-dd") + " 12:00:00",
             notes=self.notes.text().strip() or None)
         if ok:
-            self.result_data = data
             QMessageBox.information(
                 self, "Return recorded",
                 f"Stock reduced and {self.controller.fmt(data['total_minor'])} "

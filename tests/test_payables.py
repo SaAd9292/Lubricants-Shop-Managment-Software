@@ -63,7 +63,7 @@ def main() -> int:
     print("\n[payables] recording a later payment reduces the balance")
     pay.record_payment(sid, 10000, method="Cash")
     check(_bal(pay, sid)["balance"] == 15000, "balance 15000 after paying 10000")
-    check(pay.total_outstanding() == 15000, "total_outstanding = 15000")
+    check(pay.list_payables()["total_balance"] == 15000, "total owed = 15000")
     ids = [r["id"] for r in pay.list_payables(only_outstanding=True)["rows"]]
     check(sid in ids, "supplier appears in only-outstanding view")
 
@@ -194,6 +194,16 @@ def main() -> int:
     pe = led2["entries"][1]
     check(pe["purchased"] == 100000 and pe["paid"] is None,
           "credit purchase row: purchased 100000, nothing paid")
+    # REGRESSION (2026-12-23): the Suppliers list (supplier_service.list_suppliers)
+    # must subtract purchase returns too, so it agrees with the Payables list and
+    # the ledger dialog. It previously omitted returns, overstating owed by the
+    # returned amount (e.g. LEPPON FILTER list 17,309.98 vs ledger 259.98).
+    srow = {r["id"]: r for r in
+            sup_s.list_suppliers(only_active=False, limit=1000)["rows"]}[sidr]
+    check(srow["balance_owed"] == 80000,
+          "Suppliers list balance_owed subtracts the return (80000)")
+    check(srow["balance_owed"] == _bal(pay, sidr)["balance"] == led2["balance"],
+          "Suppliers list == Payables list == ledger balance (single source of truth)")
     try:
         pu.create_purchase_return(supplier_id=sidr,
                                   items=[{"product_id": rpid, "qty": 999, "unit_cost_minor": 5000}])
