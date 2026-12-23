@@ -1,6 +1,7 @@
 """Headless tests: admin delete-purchase reverses stock + payable, safely."""
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -54,20 +55,27 @@ def main() -> int:
     current_session.login(CurrentUser(id=1, username="a", full_name="A", role="admin"))
     ss.create_sale(items=[{"product_id": pid, "qty": 3}], cashier_id=1,
                    cashier_name="A", user_id=1)
-    ok, msg, _ = pc.delete(purch)
-    check(not ok and "already been sold" in msg,
-          "blocked when some units were already sold")
+    moves = pc.preview_edit(purch, [])
+    check([(m["stock_from"], m["stock_to"]) for m in moves] == [(7, -3)],
+          "preview warns the product will go below zero")
 
-    print("\n[purchase-delete] clean delete reverses everything")
-    ps.adjust_stock(pid, 10, "undo test sale", user_id=1)   # put stock back
+    print("\n[purchase-delete] a part-sold purchase can be deleted")
     ok, _, _ = pc.delete(purch)
-    check(ok, "delete succeeds once stock is restored")
+    check(ok, "delete succeeds without reversing the sale")
+    gone = json.loads(ctx.db.query_one(
+        "SELECT details FROM audit_logs WHERE action='DELETE_PURCHASE' "
+        "AND entity_id=?", (purch,))["details"])["deleted"]
+    check(gone["supplier_id"] == sup and gone["lines"][0]["qty"] == 10
+          and gone["lines"][0]["unit_cost_minor"] == 120000,
+          "the audit log keeps the whole deleted bill")
+    check(ctx.db.query_one("SELECT COUNT(*) n FROM sales WHERE status='completed'")["n"] == 1,
+          "the sale is untouched")
     check(ctx.db.query_one("SELECT COUNT(*) n FROM purchases WHERE id=?", (purch,))["n"] == 0,
           "purchase row is gone")
     check(ctx.db.query_one("SELECT COUNT(*) n FROM purchase_items WHERE purchase_id=?",
                            (purch,))["n"] == 0, "purchase items cascade-deleted")
-    check(ctx.db.query_one("SELECT stock_qty s FROM products WHERE id=?", (pid,))["s"] == 0,
-          "stock reversed (10 added -> removed)")
+    check(ctx.db.query_one("SELECT stock_qty s FROM products WHERE id=?", (pid,))["s"] == -3,
+          "stock reversed (7 - 10 = -3)")
     check(pay.supplier_ledger(sup)["balance"] == 0, "supplier liability reversed")
 
     total, passed = len(_r), sum(_r)

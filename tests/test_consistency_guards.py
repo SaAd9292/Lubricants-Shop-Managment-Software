@@ -90,7 +90,7 @@ def main() -> int:
         sale["id"], [{"sale_item_id": line, "qty": 2}, {"sale_item_id": line, "qty": 2}]))
         and stock(p) == 97, "repeated lines can't return more than was sold")
 
-    print("\n[purchases] repeated lines can't push stock negative")
+    print("\n[purchases] repeated lines are counted in full")
     p = product("Debit note", 5)
     twice = [{"product_id": p, "qty": 4, "unit_cost_minor": 100}] * 2
     check(refused(lambda: purchases.create_purchase_return(
@@ -99,8 +99,8 @@ def main() -> int:
     pur = purchases.create_purchase(supplier_id=supplier, items=[
         {"product_id": p, "qty": 4, "unit_cost_minor": 100}] * 2)
     sell(p, 3)
-    check(refused(lambda: purchases.delete_purchase(pur)) and stock(p) == 5,
-          "deleting a part-sold purchase refused")
+    purchases.delete_purchase(pur)
+    check(stock(p) == -3, "deleting a part-sold purchase takes off every line")
 
     print("\n[products] price history and permanent delete")
     p = product("History")

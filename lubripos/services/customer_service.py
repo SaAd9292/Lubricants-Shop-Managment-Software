@@ -391,6 +391,66 @@ class CustomerService:
                 "closing_balance": brought_forward + charged + paid_out - paid,
                 "balance": balance}
 
+    def sales_detail_ledger(self, customer_id: int, *, date_from: str | None = None,
+                            date_to: str | None = None) -> dict[str, Any]:
+        """Itemised SALES statement for one customer: every COMPLETED bill in the
+        period, each broken into its product lines (qty, rate, per-line discount,
+        line total) with the bill's own discount, tax and grand total.
+
+        This is deliberately NOT the money/balance ledger (that is debt_ledger):
+          * it lists BOTH cash and credit (udhaar) bills — "every sale";
+          * each bill is tagged Cash or Udhaar so the grand total reads as
+            turnover, never as money owed;
+          * recoveries, payouts, the opening balance and refunds are NOT here
+            (they belong to the money ledger), so nothing is double-counted.
+
+        date_from/date_to (YYYY-MM-DD, inclusive by date part) narrow the bills
+        listed and the period totals. Void bills are excluded. The result is safe
+        to hand to the customer as a printed statement (no cost/profit)."""
+        cust = self.get(customer_id)
+        conds = ["s.customer_id = ?", "s.status = 'completed'"]
+        params: list[Any] = [customer_id]
+        lo = (date_from or "")[:10] or None
+        hi = (date_to or "")[:10] or None
+        if lo:
+            conds.append("substr(s.sale_date,1,10) >= ?")
+            params.append(lo)
+        if hi:
+            conds.append("substr(s.sale_date,1,10) <= ?")
+            params.append(hi)
+        where = " AND ".join(conds)
+        sales = [dict(r) for r in self.db.query(
+            f"""SELECT s.id, s.invoice_no AS invoice, substr(s.sale_date,1,16) AS date,
+                   COALESCE(s.payment_method,'Cash') AS payment_method,
+                   COALESCE(s.notes,'') AS notes,
+                   s.subtotal_minor AS subtotal, s.discount_minor AS bill_discount,
+                   s.tax_minor AS tax, s.grand_total_minor AS grand_total
+               FROM sales s WHERE {where}
+               ORDER BY s.sale_date, s.id""", tuple(params))]
+        by_id = {s["id"]: s for s in sales}
+        for s in sales:
+            # 'Debt' is the udhaar/credit bill; everything else is paid at sale.
+            s["credit"] = (s["payment_method"] == "Debt")
+            pm = s["payment_method"] or "Cash"
+            s["method_label"] = "Udhaar" if s["credit"] else (pm[:1].upper() + pm[1:])
+            s["items"] = []
+        if by_id:
+            qmarks = ",".join("?" * len(by_id))
+            ids = tuple(by_id.keys())
+            for r in self.db.query(
+                f"""SELECT sale_id, product_name AS product,
+                       COALESCE(barcode,'') AS barcode, qty,
+                       unit_price_minor AS unit_price, discount_minor AS line_discount,
+                       returned_qty, line_total_minor AS line_total
+                   FROM sale_items WHERE sale_id IN ({qmarks})
+                   ORDER BY id""", ids):
+                by_id[r["sale_id"]]["items"].append(dict(r))
+        total_qty = sum(it["qty"] for s in sales for it in s["items"])
+        total_amount = sum(s["grand_total"] for s in sales)
+        return {"customer": cust, "sales": sales, "sale_count": len(sales),
+                "total_qty": total_qty, "total_amount": total_amount,
+                "date_from": lo, "date_to": hi}
+
     def get_payment(self, payment_id: int) -> dict[str, Any]:
         """Full detail of one repayment (for its receipt): customer, amount,
         method/account, note, date, plus the customer's balance right now."""

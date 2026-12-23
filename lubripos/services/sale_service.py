@@ -40,6 +40,24 @@ _RETURN_CUSTOMER_SQL = (
     "ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name ")
 
 
+def line_refund_minor(sale, item, qty: int) -> int:
+    """Refund for returning `qty` of one sale line; also what the Returns screen
+    shows, so the cashier hands over exactly what is saved.
+
+    It is the NET the customer paid, not the gross list price: unit_price_minor is
+    pre-discount, so qty*unit_price over-refunds a discounted line. The line's
+    total (already net of its per-line discount) is scaled by the bill-level
+    discount share, per unit. Integer half-up, no float drift. (Exclusive add-on
+    tax is not refunded; inclusive-tax prices are already inside subtotal, so they
+    are.)"""
+    subtotal = int(sale["subtotal_minor"] or 0)
+    if subtotal <= 0:
+        return 0
+    net = max(0, subtotal - int(sale["discount_minor"] or 0))
+    return div_half_up(int(item["line_total_minor"]) * net * qty,
+                       subtotal * int(item["qty"]))
+
+
 class SaleService:
     def __init__(self, db: Database, audit: AuditService | None = None) -> None:
         self.db = db
@@ -251,16 +269,6 @@ class SaleService:
             by_id = {r["id"]: r for r in conn.execute(
                 "SELECT * FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall()}
 
-            # Refund the NET the customer actually paid for the returned units,
-            # not the gross list price. unit_price_minor is pre-discount, so a
-            # naive qty*unit_price over-refunds any discounted line. Instead scale
-            # the line's net total (already net of its per-line discount) by the
-            # bill-level discount share (net/subtotal), per unit. Integer half-up,
-            # no float drift. (Exclusive add-on tax is not refunded; inclusive-tax
-            # prices are already inside subtotal, so they are.)
-            subtotal = int(sale["subtotal_minor"] or 0)
-            bill_disc = int(sale["discount_minor"] or 0)
-            net = max(0, subtotal - bill_disc)
             picked = []
             wanted: dict[Any, int] = {}   # one entry per sale line, so repeats can't
             for ln in lines:              # slip past the "still returnable" cap
@@ -277,12 +285,7 @@ class SaleService:
                     raise ValidationError(
                         f"Cannot return {qty} of '{item['product_name']}': "
                         f"only {remaining} still returnable.")
-                if subtotal > 0:
-                    line_refund = div_half_up(
-                        int(item["line_total_minor"]) * net * qty,
-                        subtotal * int(item["qty"]))
-                else:
-                    line_refund = 0
+                line_refund = line_refund_minor(sale, item, qty)
                 picked.append({
                     "sale_item_id": item["id"], "product_id": item["product_id"],
                     "name": item["product_name"], "qty": qty, "refund": line_refund,

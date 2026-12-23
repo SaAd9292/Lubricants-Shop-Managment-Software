@@ -6,6 +6,7 @@ Money model (all INTEGER minor units):
   * `purchases.amount_paid_minor` is what was paid AT purchase time.
   * `supplier_payments` records payments made LATER.
   * `purchase_returns` (debit notes) lower what is owed, like a payment.
+  * `supplier_adjustments` are signed manual corrections (+ owe more / - owe less).
   * balance = opening + purchases - paid at purchase - payments - returns
     (the formula lives in supplier_service.supplier_balance_sql)
 
@@ -125,11 +126,18 @@ class PayableService:
                   COALESCE(notes,'') AS notes
                FROM purchase_returns WHERE {rw}
                ORDER BY return_date DESC, id DESC""", tuple(rp))]
+        aw, ap = _supplier_range(supplier_id, "adjust_date", date_from, date_to)
+        adjustments = [dict(r) for r in self.db.query(
+            f"""SELECT id, substr(adjust_date,1,10) AS date, amount_minor AS amount,
+                  COALESCE(reason,'') AS reason, COALESCE(notes,'') AS notes
+               FROM supplier_adjustments WHERE {aw}
+               ORDER BY adjust_date DESC, id DESC""", tuple(ap))]
 
         # per-period subtotals (what's shown)
         purchased = sum(p["total"] for p in purchases)
         paid = sum(p["paid_at"] for p in purchases) + sum(p["amount"] for p in payments)
         returned = sum(r["amount"] for r in returns)
+        adjusted = sum(a["amount"] for a in adjustments)   # signed: +owe more / -owe less
 
         # TRUE current balance across all time (unaffected by the date filter)
         opening = sup["opening"]
@@ -153,13 +161,19 @@ class PayableService:
                 "SELECT COALESCE(SUM(total_minor),0) a FROM purchase_returns "
                 "WHERE supplier_id = ? AND substr(return_date,1,10) < ?",
                 (supplier_id, lo))["a"]
-            brought_forward += pre_purch - pre_pay - pre_ret
+            pre_adj = self.db.query_one(
+                "SELECT COALESCE(SUM(amount_minor),0) a FROM supplier_adjustments "
+                "WHERE supplier_id = ? AND substr(adjust_date,1,10) < ?",
+                (supplier_id, lo))["a"]
+            brought_forward += pre_purch - pre_pay - pre_ret + pre_adj
 
         return {"supplier": dict(sup), "purchases": purchases, "payments": payments,
-                "returns": returns, "purchased": purchased, "paid": paid,
-                "returned": returned, "opening": opening,
+                "returns": returns, "adjustments": adjustments,
+                "purchased": purchased, "paid": paid,
+                "returned": returned, "adjusted": adjusted, "opening": opening,
                 "opening_balance": brought_forward,
-                "closing_balance": brought_forward + purchased - paid - returned,
+                "closing_balance": brought_forward + purchased - paid - returned
+                                   + adjusted,
                 "balance": balance,
                 "entries": self._ledger_entries(supplier_id, date_from, date_to,
                                                 brought_forward)}
@@ -202,6 +216,19 @@ class PayableService:
             moves.append((r["ts"] or "", 2, {
                 "kind": "return", "id": r["id"], "details": "Return (debit note)",
                 "notes": r["notes"], "purchased": None, "paid": r["amount"]}))
+        w, p = _supplier_range(supplier_id, "adjust_date", date_from, date_to)
+        for r in self.db.query(
+                f"""SELECT id, adjust_date AS ts, amount_minor AS amount,
+                      COALESCE(reason,'') AS reason, COALESCE(notes,'') AS notes
+                   FROM supplier_adjustments WHERE {w}""", tuple(p)):
+            amt = r["amount"]
+            det = "Adjustment" + (f" — {r['reason']}" if r["reason"] else "")
+            # signed: +amount raises what we owe (like a purchase); -amount lowers it
+            moves.append((r["ts"] or "", 3, {
+                "kind": "adjustment", "id": r["id"], "details": det,
+                "notes": r["notes"],
+                "purchased": amt if amt > 0 else None,
+                "paid": (-amt) if amt < 0 else None}))
         moves.sort(key=lambda m: (m[0], m[1], m[2]["id"]))
 
         rows = [{"kind": "opening", "id": None,
@@ -212,6 +239,72 @@ class PayableService:
             bal += (e["purchased"] or 0) - (e["paid"] or 0)
             rows.append({**e, "date": ts[:10], "balance": bal})
         return rows
+
+    def purchase_detail_ledger(self, supplier_id: int, *,
+                               date_from: str | None = None,
+                               date_to: str | None = None) -> dict[str, Any]:
+        """Itemised PURCHASE statement for one supplier: every purchase bill in
+        the period, each broken into its product lines (qty, unit cost, per-line
+        discount, line total) with the bill's own discount, tax and total, plus
+        what was paid at purchase and what was left on credit.
+
+        The twin of CustomerService.sales_detail_ledger, for the buying side.
+        This is a stock/purchase statement, NOT the payables money ledger
+        (supplier_ledger): later payments and debit-note returns are not listed
+        here, so nothing is double-counted. The bill subtotal is computed from the
+        lines (purchases store only the net total), so subtotal − discount + tax
+        == total for every bill.
+
+        date_from/date_to (YYYY-MM-DD, inclusive by date part) narrow the bills
+        listed and the period totals."""
+        sup = self.db.query_one(
+            "SELECT id, name, phone FROM suppliers WHERE id = ?", (supplier_id,))
+        if not sup:
+            raise NotFoundError(f"Supplier {supplier_id} not found")
+        conds = ["p.supplier_id = ?"]
+        params: list[Any] = [supplier_id]
+        lo = (date_from or "")[:10] or None
+        hi = (date_to or "")[:10] or None
+        if lo:
+            conds.append("substr(p.purchase_date,1,10) >= ?")
+            params.append(lo)
+        if hi:
+            conds.append("substr(p.purchase_date,1,10) <= ?")
+            params.append(hi)
+        where = " AND ".join(conds)
+        purchases = [dict(r) for r in self.db.query(
+            f"""SELECT p.id, COALESCE(p.supplier_invoice_no,'') AS invoice,
+                   substr(p.purchase_date,1,16) AS date, COALESCE(p.notes,'') AS notes,
+                   p.discount_minor AS bill_discount, p.tax_minor AS tax,
+                   p.total_minor AS total, p.amount_paid_minor AS paid_at,
+                   (p.total_minor - p.amount_paid_minor) AS credit
+               FROM purchases p WHERE {where}
+               ORDER BY p.purchase_date, p.id""", tuple(params))]
+        by_id = {p["id"]: p for p in purchases}
+        for p in purchases:
+            p["items"] = []
+            p["subtotal"] = 0
+        if by_id:
+            qmarks = ",".join("?" * len(by_id))
+            ids = tuple(by_id.keys())
+            for r in self.db.query(
+                f"""SELECT pi.purchase_id,
+                       COALESCE(pr.name, '(deleted product)') AS product,
+                       pi.qty, pi.unit_cost_minor AS unit_cost,
+                       pi.discount_minor AS line_discount,
+                       pi.line_total_minor AS line_total
+                   FROM purchase_items pi
+                   LEFT JOIN products pr ON pr.id = pi.product_id
+                   WHERE pi.purchase_id IN ({qmarks})
+                   ORDER BY pi.id""", ids):
+                row = dict(r)
+                by_id[row["purchase_id"]]["items"].append(row)
+                by_id[row["purchase_id"]]["subtotal"] += row["line_total"]
+        total_qty = sum(it["qty"] for p in purchases for it in p["items"])
+        total_amount = sum(p["total"] for p in purchases)
+        return {"supplier": dict(sup), "purchases": purchases,
+                "purchase_count": len(purchases), "total_qty": total_qty,
+                "total_amount": total_amount, "date_from": lo, "date_to": hi}
 
     def list_payments(self, *, date_from: str | None = None,
                       date_to: str | None = None) -> dict[str, Any]:
@@ -336,3 +429,38 @@ class PayableService:
         log.info("Recorded supplier payment id=%s supplier=%s amount=%s",
                  pay_id, supplier_id, amount_minor)
         return pay_id
+
+    def record_adjustment(self, supplier_id: int, amount_minor: int, *,
+                          reason: str, notes: str | None = None,
+                          adjust_date: str | None = None,
+                          user_id: int | None = None) -> int:
+        """Record a manual balance correction for a supplier. amount_minor is
+        SIGNED: positive raises what we owe, negative lowers it. A non-empty
+        reason is mandatory. Does NOT touch cash, stock or profit — it only
+        moves the payable balance. Returns the new adjustment id."""
+        sup = self.db.query_one(
+            "SELECT id FROM suppliers WHERE id = ?", (supplier_id,))
+        if not sup:
+            raise NotFoundError(f"Supplier {supplier_id} not found")
+        amount_minor = int(amount_minor)
+        if amount_minor == 0:
+            raise ValidationError("Adjustment amount cannot be zero.")
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValidationError("An adjustment needs a reason.")
+        ensure_not_future(adjust_date, label="adjustment date")
+        cur = self.db.execute(
+            "INSERT INTO supplier_adjustments (supplier_id, amount_minor, reason, "
+            "notes, adjust_date, created_by) "
+            "VALUES (?,?,?,?,COALESCE(?, strftime('%Y-%m-%d %H:%M:%S','now')),?)",
+            (supplier_id, amount_minor, reason, (notes or None),
+             adjust_date, user_id),
+        )
+        adj_id = cur.lastrowid
+        self.audit.record(action="SUPPLIER_ADJUST", user_id=user_id,
+                          entity_type="supplier", entity_id=supplier_id,
+                          details={"adjustment_id": adj_id,
+                                   "amount_minor": amount_minor, "reason": reason})
+        log.info("Recorded supplier adjustment id=%s supplier=%s amount=%s (%s)",
+                 adj_id, supplier_id, amount_minor, reason)
+        return adj_id

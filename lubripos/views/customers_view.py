@@ -123,8 +123,13 @@ class CustomersView(PagedListMixin, QWidget):
         debt_btn = QPushButton("Ledger")
         debt_btn.setObjectName("Secondary")
         debt_btn.clicked.connect(self._open_ledger)
+        detail_btn = QPushButton("Detailed ledger")
+        detail_btn.setObjectName("Secondary")
+        detail_btn.setToolTip("Itemised statement: every sale broken into its products")
+        detail_btn.clicked.connect(self._open_sales_ledger)
         footer.addWidget(hist_btn)
         footer.addWidget(debt_btn)
+        footer.addWidget(detail_btn)
         footer.addWidget(edit_btn)
         footer.addWidget(self.del_btn)
         footer.addStretch(1)
@@ -283,6 +288,13 @@ class CustomersView(PagedListMixin, QWidget):
             return
         CustomerLedgerDialog(self, self.controller, cid).exec()
         self._reload()   # balance may have changed
+
+    def _open_sales_ledger(self) -> None:
+        cid = self._selected_id()
+        if cid is None:
+            QMessageBox.information(self, "No selection", "Select a customer first.")
+            return
+        CustomerSalesLedgerDialog(self, self.controller, cid).exec()
 
     def _delete_selected(self) -> None:
         cid = self._selected_id()
@@ -755,3 +767,268 @@ class CustomerLedgerDialog(QDialog):
         report = self._report()
         cust = report["subtitle"].split("  ·  ")[0].replace(" ", "_")
         export_report(self, report, company, fmt, f"ledger_{cust}", "ledger")
+
+
+class CustomerSalesLedgerDialog(QDialog):
+    """Read-only ITEMISED sales statement for one customer: every completed bill
+    (cash AND credit) broken into its product lines — qty, rate, per-line
+    discount and line total — with each bill's own discount, tax and grand total.
+
+    This is NOT the money/balance ledger (that is CustomerLedgerDialog): it shows
+    what was bought, not what is owed, so each bill is tagged Cash or Udhaar and
+    the grand total is turnover. Recoveries, payouts and the opening balance are
+    not shown here. Safe to hand to the customer (no cost/profit)."""
+
+    COLS = ["Date", "Bill / Product", "Qty", "Rate", "Discount", "Line total"]
+
+    def __init__(self, parent, controller: CustomerController, customer_id: int) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self.customer_id = customer_id
+        self.setWindowTitle("Customer sales ledger")
+        self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
+                            | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(760, 500)
+        resize_within_screen(self, 1150, 740)
+        self._build()
+        self._refresh()
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        self.head = QLabel("")
+        self.head.setObjectName("PageTitle")
+        root.addWidget(self.head)
+        sub = QLabel("Every sale, itemised (cash and udhaar). Grand total is "
+                     "turnover, not money owed — see the plain Ledger for the balance.")
+        sub.setObjectName("Muted")
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        fbar = QHBoxLayout()
+        self.all_cb = QCheckBox("All dates")
+        self.all_cb.setChecked(True)
+        self.all_cb.stateChanged.connect(self._on_toggle)
+        fbar.addWidget(self.all_cb)
+        fbar.addWidget(QLabel("From"))
+        self.d_from = QDateEdit()
+        self.d_from.setCalendarPopup(True)
+        self.d_from.setDisplayFormat("dd MMM yyyy")
+        self.d_from.setDate(QDate.currentDate().addMonths(-1))
+        self.d_from.setEnabled(False)
+        self.d_from.dateChanged.connect(lambda _=None: self._refresh())
+        fbar.addWidget(self.d_from)
+        fbar.addWidget(QLabel("To"))
+        self.d_to = QDateEdit()
+        self.d_to.setCalendarPopup(True)
+        self.d_to.setDisplayFormat("dd MMM yyyy")
+        self.d_to.setDate(QDate.currentDate())
+        self.d_to.setEnabled(False)
+        self.d_to.dateChanged.connect(lambda _=None: self._refresh())
+        fbar.addWidget(self.d_to)
+        fbar.addStretch(1)
+        root.addLayout(fbar)
+
+        self.tbl = QTableWidget(0, len(self.COLS))
+        self.tbl.setHorizontalHeaderLabels(self.COLS)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        root.addWidget(self.tbl, 1)
+
+        self.totals_lbl = QLabel("")
+        self.totals_lbl.setStyleSheet("font-weight:700;")
+        root.addWidget(self.totals_lbl)
+
+        bar = QHBoxLayout()
+        print_btn = QPushButton("Print / PDF")
+        print_btn.setObjectName("Secondary")
+        print_btn.clicked.connect(lambda: self._export("pdf"))
+        excel_btn = QPushButton("Export Excel")
+        excel_btn.setObjectName("Secondary")
+        excel_btn.clicked.connect(lambda: self._export("xlsx"))
+        bar.addWidget(print_btn)
+        bar.addWidget(excel_btn)
+        bar.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("Secondary")
+        close_btn.clicked.connect(self.accept)
+        bar.addWidget(close_btn)
+        root.addLayout(bar)
+
+    def _range(self) -> tuple[str | None, str | None]:
+        if self.all_cb.isChecked():
+            return None, None
+        return (self.d_from.date().toString("yyyy-MM-dd"),
+                self.d_to.date().toString("yyyy-MM-dd"))
+
+    def _on_toggle(self) -> None:
+        on = not self.all_cb.isChecked()
+        self.d_from.setEnabled(on)
+        self.d_to.setEnabled(on)
+        self._refresh()
+
+    def _load(self) -> dict:
+        df, dt = self._range()
+        return self.controller.sales_ledger(self.customer_id, date_from=df, date_to=dt)
+
+    @staticmethod
+    def _bill_caption(s: dict) -> str:
+        cap = f"Bill {s['invoice']}  ·  {s['method_label']}"
+        extra = []
+        if s.get("bill_discount"):
+            extra.append("bill disc")
+        if s.get("tax"):
+            extra.append("tax")
+        if s.get("notes"):
+            cap += f"  —  {s['notes']}"
+        return cap
+
+    def _refresh(self) -> None:
+        data = self._load()
+        cust = data["customer"]
+        fmt = self.controller.fmt
+        self.head.setText(cust["name"]
+                          + (f"   ·   {cust['phone']}" if cust.get("phone") else ""))
+
+        grey = QColor("#f2f2f2")
+        head_bg = QColor("#e6e6e6")
+        self.tbl.setRowCount(0)
+        r = 0
+
+        def _add_row():
+            nonlocal r
+            self.tbl.insertRow(r)
+            r += 1
+            return r - 1
+
+        for s in data["sales"]:
+            # bill header row
+            row = _add_row()
+            dcell = QTableWidgetItem(s["date"])
+            cap = QTableWidgetItem(self._bill_caption(s))
+            f = cap.font(); f.setBold(True); cap.setFont(f); dcell.setFont(f)
+            self.tbl.setItem(row, 0, dcell)
+            self.tbl.setItem(row, 1, cap)
+            for col in (2, 3, 4, 5):
+                it = QTableWidgetItem("")
+                it.setBackground(head_bg)
+                self.tbl.setItem(row, col, it)
+            dcell.setBackground(head_bg); cap.setBackground(head_bg)
+
+            for it in s["items"]:
+                row = _add_row()
+                name = it["product"]
+                if it.get("returned_qty"):
+                    name += f"   ({it['returned_qty']} returned)"
+                self.tbl.setItem(row, 0, QTableWidgetItem(""))
+                self.tbl.setItem(row, 1, QTableWidgetItem("   " + name))
+                self.tbl.setItem(row, 2, _money_item(str(it["qty"])))
+                self.tbl.setItem(row, 3, _money_item(fmt(it["unit_price"])))
+                self.tbl.setItem(row, 4, _money_item(
+                    fmt(it["line_discount"]) if it["line_discount"] else ""))
+                self.tbl.setItem(row, 5, _money_item(fmt(it["line_total"])))
+
+            # bill total row
+            row = _add_row()
+            label = "Bill total"
+            bits = []
+            if s.get("bill_discount"):
+                bits.append(f"less {fmt(s['bill_discount'])} bill discount")
+            if s.get("tax"):
+                bits.append(f"plus {fmt(s['tax'])} tax")
+            if bits:
+                label += "  (" + ", ".join(bits) + ")"
+            lab = QTableWidgetItem(label)
+            tot = _money_item(fmt(s["grand_total"]))
+            f = lab.font(); f.setBold(True); lab.setFont(f); tot.setFont(f)
+            self.tbl.setItem(row, 1, lab)
+            self.tbl.setItem(row, 5, tot)
+            for col in (0, 2, 3, 4):
+                self.tbl.setItem(row, col, QTableWidgetItem(""))
+            for col in range(len(self.COLS)):
+                self.tbl.item(row, col).setBackground(grey)
+
+        if not data["sales"]:
+            row = _add_row()
+            self.tbl.setItem(row, 1, QTableWidgetItem("No sales in this period."))
+
+        # hide the Discount column (index 4) when no line in view has a discount
+        has_disc = any(it["line_discount"] for s in data["sales"] for it in s["items"])
+        self.tbl.setColumnHidden(4, not has_disc)
+        # size money columns to their widest cell (bold totals are wider than the
+        # item rows, so without this the bill-total value clips), then let the
+        # Bill / Product column take the slack.
+        self.tbl.resizeColumnsToContents()
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+
+        df, _dt = self._range()
+        period = "all dates" if not df else f"{df} to {_dt}"
+        self.totals_lbl.setText(
+            f"{data['sale_count']} bills   ·   {data['total_qty']} items   ·   "
+            f"Total ({period}):  {fmt(data['total_amount'])}")
+
+    # -- print / export ----------------------------------------------
+    def _report(self) -> dict:
+        data = self._load()
+        cust = data["customer"]
+        df, dt_to = self._range()
+        fmt = self.controller.fmt
+        # Only show the Discount column when at least one line in the whole
+        # statement actually has a discount; otherwise drop it so a clean bill
+        # doesn't carry a column of blanks. Where it IS shown, a zero-discount
+        # line prints blank (not "Rs 0.00"), so the column is pre-formatted text.
+        has_disc = any(it["line_discount"] for s in data["sales"] for it in s["items"])
+        columns = [
+            {"key": "product", "label": "Product"},
+            {"key": "qty", "label": "Qty", "align": "right"},
+            {"key": "rate", "label": "Rate", "align": "right", "money": True},
+        ]
+        if has_disc:
+            columns.append({"key": "discount", "label": "Discount", "align": "right"})
+        columns.append({"key": "line_total", "label": "Line total",
+                        "align": "right", "money": True})
+        sections = []
+        for s in data["sales"]:
+            rows = []
+            for it in s["items"]:
+                name = it["product"]
+                if it.get("returned_qty"):
+                    name += f" ({it['returned_qty']} returned)"
+                rows.append({"product": name, "qty": it["qty"],
+                             "rate": it["unit_price"],
+                             "discount": fmt(it["line_discount"]) if it["line_discount"] else "",
+                             "line_total": it["line_total"]})
+            tlabel = "Bill total"
+            bits = []
+            if s.get("bill_discount"):
+                bits.append(f"less {self.controller.fmt(s['bill_discount'])} bill disc")
+            if s.get("tax"):
+                bits.append(f"plus {self.controller.fmt(s['tax'])} tax")
+            if bits:
+                tlabel += " (" + ", ".join(bits) + ")"
+            sections.append({
+                "name": f"{s['date']}  ·  {self._bill_caption(s)}",
+                "columns": columns, "rows": rows,
+                "total_label": tlabel, "total": s["grand_total"]})
+        sub = cust["name"] + (f"  ·  {cust['phone']}" if cust.get("phone") else "")
+        if df:
+            sub += f"  ·  {df} to {dt_to}"
+        summary = [
+            {"label": "Bills", "value": data["sale_count"]},
+            {"label": "Items", "value": data["total_qty"]},
+            {"label": "Total sales (turnover)", "value": data["total_amount"],
+             "money": True},
+        ]
+        return {
+            "key": "customer_sales_ledger", "title": "Customer Sales Ledger",
+            "subtitle": sub, "layout": "sections", "orientation": "portrait",
+            "sections": sections, "summary": summary,
+        }
+
+    def _export(self, fmt: str) -> None:
+        company = self.controller.ctx.company.get_company()
+        report = self._report()
+        cust = report["subtitle"].split("  ·  ")[0].replace(" ", "_")
+        export_report(self, report, company, fmt, f"sales_ledger_{cust}", "sales_ledger")

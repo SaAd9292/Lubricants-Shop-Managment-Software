@@ -89,6 +89,45 @@ class PurchaseController(BaseController):
             return purchase_id
         return self._guarded(op, "record.edit")
 
+    def edit_lines(self, purchase_id: int, *, supplier_id: int | None,
+                   lines: list[dict[str, Any]], purchase_date=None,
+                   supplier_invoice_no=None, notes=None, amount_paid=None,
+                   discount=0, tax=0):
+        """Edit a purchase's LINE ITEMS (and header) in place — admin only.
+        Same decimal line shape as create(): lines = [{product_id, qty,
+        unit_cost (decimal), discount (decimal)?}]. Moves only the net stock
+        change per product and does not re-price products. Returns
+        (ok, msg, purchase_id)."""
+        items: list[dict[str, Any]] = []
+        try:
+            for ln in lines:
+                items.append({
+                    "product_id": ln["product_id"],
+                    "qty": int(ln["qty"]),
+                    "unit_cost_minor": self.to_minor(ln["unit_cost"]),
+                    "discount_minor": self.to_minor(ln.get("discount") or 0),
+                })
+            amount_paid_minor = (None if amount_paid is None
+                                 else self.to_minor(amount_paid))
+            discount_minor = self.to_minor(discount or 0)
+            tax_minor = self.to_minor(tax or 0)
+        except (ValueError, ArithmeticError, KeyError):
+            return False, "Invalid line data (check quantities, costs, discounts, tax, amount paid).", None
+
+        def op(uid):
+            self.purchases.update_purchase_lines(
+                purchase_id, items=items, supplier_id=supplier_id,
+                purchase_date=purchase_date, supplier_invoice_no=supplier_invoice_no,
+                notes=notes, amount_paid_minor=amount_paid_minor,
+                discount_minor=discount_minor, tax_minor=tax_minor, user_id=uid)
+            return purchase_id
+        return self._guarded(op)      # admin only, like create(): it moves stock
+
+    def preview_edit(self, purchase_id: int,
+                     lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Stock changes edit_lines would make (nothing is written)."""
+        return self.purchases.preview_line_edit(purchase_id, lines)
+
     def create_return(self, *, supplier_id: int | None, lines: list[dict[str, Any]],
                       purchase_id: int | None = None, return_date: str | None = None,
                       notes: str | None = None):

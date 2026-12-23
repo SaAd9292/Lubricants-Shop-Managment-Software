@@ -47,7 +47,7 @@ def class_methods(path: Path, cls: str) -> set[str]:
 # (file, class, [methods that MUST exist on that class or a shared base of it])
 EXPECTED = [
     ("returns_view.py", "ReturnsView",
-     ["_build_ui", "_fetch", "_process", "_no_receipt_return",
+     ["_build_ui", "_fetch", "_process", "_row_refund", "_no_receipt_return",
       "_reload_history", "_sync_hist_btns", "_selected_return_id",
       "_edit_selected", "_reverse_selected", "_view_details"]),
     ("returns_view.py", "ReturnEditDialog", ["values"]),
@@ -87,7 +87,7 @@ EXPECTED = [
     ("new_purchase_dialog.py", "NewPurchaseDialog",
      ["_build_ui", "_refresh_products", "_on_pick", "_pieces", "_update_unit_hint",
       "eventFilter", "_add_line", "_render_cart", "_recompute", "_update_credit",
-      "_save"]),
+      "_load_for_edit", "_edit_cart_row", "_reset_entry", "_confirm_edit", "_save"]),
     ("purchase_return_dialog.py", "PurchaseReturnDialog",
      ["_build_ui", "_refresh_products", "_on_pick", "_pieces", "_update_unit_hint",
       "eventFilter", "_add_line", "_render_cart", "_process"]),

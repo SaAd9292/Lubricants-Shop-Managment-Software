@@ -34,6 +34,7 @@ def supplier_balance_sql(opening: str, sid: str) -> str:
               + unpaid purchases (total - paid at purchase)    -> we owe more
               - later supplier payments                         -> we owe less
               - purchase returns / debit notes                  -> we owe less
+              + manual adjustments (signed)                     -> +/- correction
 
     `opening` is the SQL for the opening-balance column and `sid` the SQL that
     identifies the supplier in a correlated sub-query. Both are INTERNAL,
@@ -47,6 +48,8 @@ def supplier_balance_sql(opening: str, sid: str) -> str:
         f"- COALESCE((SELECT SUM(amount_minor) FROM supplier_payments "
         f"WHERE supplier_id = {sid}),0) "
         f"- COALESCE((SELECT SUM(total_minor) FROM purchase_returns "
+        f"WHERE supplier_id = {sid}),0) "
+        f"+ COALESCE((SELECT SUM(amount_minor) FROM supplier_adjustments "
         f"WHERE supplier_id = {sid}),0))"
     )
 

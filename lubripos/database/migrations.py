@@ -14,7 +14,7 @@ from .connection import Database
 
 log = get_logger(__name__)
 
-CURRENT_VERSION = 35
+CURRENT_VERSION = 36
 
 
 def run_migrations(db: Database) -> None:
@@ -50,6 +50,7 @@ def run_migrations(db: Database) -> None:
     _migration_33_purchase_tax(db)
     _migration_34_purchase_returns(db)
     _migration_35_money_transfers(db)
+    _migration_36_supplier_adjustments(db)
     db.execute(
         "INSERT INTO app_meta (key, value) VALUES ('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -469,6 +470,35 @@ def _migration_29_cash_counts(db: Database) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS idx_cashcounts_date "
                "ON cash_counts(count_date)")
     log.info("Migration: added cash_counts table")
+
+
+def _migration_36_supplier_adjustments(db: Database) -> None:
+    """v36: manual balance adjustments for a supplier account. A reconciliation
+    tool for correcting what the ledger says we owe to the true, agreed figure
+    (e.g. a historical carry-in error, an off-system discount or a write-off),
+    WITHOUT touching cash, stock or profit.
+
+    amount_minor is SIGNED, matching the balance formula's direction:
+      * positive  -> we owe MORE  (same sign as an unpaid purchase)
+      * negative  -> we owe LESS  (same sign as a payment / debit note)
+    A reason is mandatory and every row is audited, so each correction is
+    traceable. Purely additive (new table + indexes)."""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS supplier_adjustments ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " supplier_id  INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,"
+        " amount_minor INTEGER NOT NULL CHECK (amount_minor <> 0),"
+        " reason       TEXT NOT NULL,"
+        " notes        TEXT,"
+        " adjust_date  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),"
+        " created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,"
+        " created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now'))"
+        ")")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_supadj_supplier "
+               "ON supplier_adjustments(supplier_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_supadj_date "
+               "ON supplier_adjustments(adjust_date)")
+    log.info("Migration: added supplier_adjustments table (manual balance corrections)")
 
 
 def _migration_35_money_transfers(db: Database) -> None:

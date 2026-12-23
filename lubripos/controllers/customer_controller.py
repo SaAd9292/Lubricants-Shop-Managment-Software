@@ -43,6 +43,12 @@ class CustomerController(BaseController):
         return self.customers.debt_ledger(
             customer_id, date_from=date_from, date_to=date_to)
 
+    def sales_ledger(self, customer_id: int, *, date_from: str | None = None,
+                     date_to: str | None = None) -> dict[str, Any]:
+        """Itemised sales statement (every bill broken into its product lines)."""
+        return self.customers.sales_detail_ledger(
+            customer_id, date_from=date_from, date_to=date_to)
+
     def record_payment(self, customer_id: int, amount_major: float, *,
                        method: str | None = None, account_id: int | None = None,
                        account_name: str | None = None, notes: str | None = None,

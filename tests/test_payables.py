@@ -256,6 +256,60 @@ def main() -> int:
     except ValidationError:
         check(True, "update_payment rejects a future date")
 
+    print("\n[payables] manual balance adjustment (signed, no cash/stock impact)")
+    sida = sup_s.create({"name": "Adjust Co"})
+    pu.create_purchase(supplier_id=sida, amount_paid_minor=0,
+                       items=[{"product_id": pid, "qty": 10, "unit_cost_minor": 5000}])
+    check(_bal(pay, sida)["balance"] == 50000, "owe 50000 before any adjustment")
+    stock_before = ps.get(pid)["stock_qty"]
+    # decrease what we owe by 12000 (negative)
+    pay.record_adjustment(sida, -12000, reason="Reconcile to statement")
+    check(_bal(pay, sida)["balance"] == 38000, "negative adjustment lowers owed to 38000")
+    # increase what we owe by 2000 (positive)
+    pay.record_adjustment(sida, 2000, reason="Opening balance correction")
+    check(_bal(pay, sida)["balance"] == 40000, "positive adjustment raises owed to 40000")
+    check(ps.get(pid)["stock_qty"] == stock_before, "adjustment never touches stock")
+    # single source of truth: Suppliers list == Payables list == ledger
+    srow = {r["id"]: r for r in
+            sup_s.list_suppliers(only_active=False, limit=1000)["rows"]}[sida]
+    leda = pay.supplier_ledger(sida)
+    check(srow["balance_owed"] == _bal(pay, sida)["balance"] == leda["balance"] == 40000,
+          "Suppliers list == Payables list == ledger balance after adjustments")
+    check(leda["adjusted"] == -10000 and len(leda["adjustments"]) == 2,
+          "ledger exposes signed net adjustment (-10000) and both rows")
+    kinds = [e["kind"] for e in leda["entries"]]
+    check(kinds.count("adjustment") == 2 and leda["entries"][-1]["balance"] == 40000,
+          "combined ledger shows both adjustment rows, running balance 40000")
+    # a decrease shows under paid, an increase under purchased
+    adj_rows = [e for e in leda["entries"] if e["kind"] == "adjustment"]
+    check(any(e["paid"] == 12000 for e in adj_rows)
+          and any(e["purchased"] == 2000 for e in adj_rows),
+          "decrease lands in paid (12000), increase in purchased (2000)")
+    # closing_balance accounts for the adjustment
+    check(leda["closing_balance"] == 40000, "closing balance includes the adjustment")
+    # guards
+    try:
+        pay.record_adjustment(sida, 0, reason="x"); check(False, "zero adjustment should raise")
+    except ValidationError:
+        check(True, "zero adjustment rejected")
+    try:
+        pay.record_adjustment(sida, 1000, reason="   "); check(False, "blank reason should raise")
+    except ValidationError:
+        check(True, "adjustment requires a reason")
+    try:
+        pay.record_adjustment(sida, 1000, reason="late", adjust_date=future)
+        check(False, "future-dated adjustment should raise")
+    except ValidationError:
+        check(True, "adjustment rejects a future date")
+    # date-window brought-forward: an old adjustment lands in the opening balance
+    pay.record_adjustment(sida, 5000, reason="Historical", adjust_date="2020-01-15 12:00:00")
+    win = pay.supplier_ledger(sida, date_from="2024-01-01")
+    # only the 2020 +5000 predates the window; the 2026 purchase/adjustments are IN it
+    check(win["opening_balance"] == 5000,
+          "pre-window adjustment (+5000) is carried into the opening balance")
+    check(win["closing_balance"] == 45000 and win["balance"] == 45000,
+          "window closing + all-time balance = 45000 after historical +5000")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

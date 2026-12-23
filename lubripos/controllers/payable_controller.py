@@ -28,6 +28,12 @@ class PayableController(BaseController):
         return self.payables.supplier_ledger(
             supplier_id, date_from=date_from, date_to=date_to)
 
+    def purchase_ledger(self, supplier_id: int, *, date_from: str | None = None,
+                        date_to: str | None = None) -> dict[str, Any]:
+        """Itemised purchase statement (every bill broken into its product lines)."""
+        return self.payables.purchase_detail_ledger(
+            supplier_id, date_from=date_from, date_to=date_to)
+
     def payments(self, *, date_from: str | None = None,
                  date_to: str | None = None) -> dict[str, Any]:
         return self.payables.list_payments(date_from=date_from, date_to=date_to)
@@ -73,3 +79,19 @@ class PayableController(BaseController):
                 supplier_id, amount_minor, method=method, notes=notes,
                 payment_date=payment_date, user_id=uid),
             what="Record payment")
+
+    def adjust_balance(self, supplier_id: int, amount: float, *,
+                       reason: str, notes: str | None = None,
+                       adjust_date: str | None = None):
+        """Manually correct what we owe a supplier. `amount` is a SIGNED decimal:
+        positive raises the balance owed, negative lowers it. Admin only.
+        Returns (ok, msg, adjustment_id)."""
+        try:
+            amount_minor = self.to_minor(amount or 0)
+        except (ValueError, ArithmeticError):
+            return False, "Invalid adjustment amount.", None
+        return self._guarded(
+            lambda uid: self.payables.record_adjustment(
+                supplier_id, amount_minor, reason=reason, notes=notes,
+                adjust_date=adjust_date, user_id=uid),
+            what="Adjust supplier balance")
