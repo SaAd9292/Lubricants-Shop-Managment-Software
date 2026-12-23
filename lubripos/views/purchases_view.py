@@ -1,12 +1,9 @@
 """Purchases page: purchase history + create new purchase + view details."""
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
+from html import escape
 
-from PySide6.QtCore import QDate, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView,
@@ -15,25 +12,25 @@ from PySide6.QtWidgets import (
 )
 
 from ..app_context import AppContext
+from ..core import money
 from ..core.session import current_session
-from ..reports.report_exporter import to_pdf
 from ..ui.widgets import DataTable
 from ..controllers.purchase_controller import PurchaseController
 from .new_purchase_dialog import NewPurchaseDialog
 from .purchase_return_dialog import PurchaseReturnDialog
 from .security_prompt import require_admin_password
+from .list_common import PagedListMixin, open_as_pdf, select_record, selected_row_id
 
-PAGE_SIZE = 25
 COLUMNS = ["Date", "Supplier", "Lines", "Total Qty", "Total", "Invoice #"]
 
 
-class PurchasesView(QWidget):
+class PurchasesView(PagedListMixin, QWidget):
+    row_noun = "purchases"
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
         self.controller = PurchaseController(ctx)
-        self._page = 0
-        self._total = 0
         self._build_ui()
         self._reload()
 
@@ -120,30 +117,10 @@ class PurchasesView(QWidget):
             self.del_btn.clicked.connect(self._delete_selected)
             footer.addWidget(self.del_btn)
         footer.addStretch(1)
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     # -- data ---------------------------------------------------------
-    def _on_date_toggle(self) -> None:
-        on = self.f_bydate.isChecked()
-        self.f_from.setEnabled(on)
-        self.f_to.setEnabled(on)
-        self._reset_and_reload()
-
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
-
     def _reload(self) -> None:
         date_from = date_to = None
         if self.f_bydate.isChecked():
@@ -153,8 +130,8 @@ class PurchasesView(QWidget):
             supplier_id=self.f_supplier.currentData(),
             date_from=date_from,
             date_to=date_to,
-            limit=PAGE_SIZE,
-            offset=self._page * PAGE_SIZE,
+            limit=self.page_size,
+            offset=self._page * self.page_size,
         )
         self._total = result["total"]
         self._populate(result["rows"])
@@ -178,29 +155,6 @@ class PurchasesView(QWidget):
                 if c == 0:
                     item.setData(Qt.UserRole, p["id"])
                 self.table.setItem(r, c, item)
-
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(f"Page {self._page + 1} of {pages}   ({self._total} purchases)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
-    def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
 
     # -- actions ------------------------------------------------------
     def _new_purchase(self) -> None:
@@ -288,10 +242,10 @@ class PurchaseDetailDialog(QDialog):
         root.setContentsMargins(20, 20, 20, 20)
 
         meta = QLabel(
-            f"<b>Supplier:</b> {purchase.get('supplier_name') or '—'}<br>"
+            f"<b>Supplier:</b> {escape(purchase.get('supplier_name') or '—')}<br>"
             f"<b>Date:</b> {(purchase.get('purchase_date') or '')[:16]}<br>"
-            f"<b>Invoice #:</b> {purchase.get('supplier_invoice_no') or '—'}<br>"
-            f"<b>Notes:</b> {purchase.get('notes') or '—'}"
+            f"<b>Invoice #:</b> {escape(purchase.get('supplier_invoice_no') or '—')}<br>"
+            f"<b>Notes:</b> {escape(purchase.get('notes') or '—')}"
         )
         meta.setTextFormat(Qt.RichText)
         root.addWidget(meta)
@@ -394,15 +348,8 @@ class PurchaseDetailDialog(QDialog):
     def _print(self) -> None:
         if self._ctx is None:
             return
-        company = self._ctx.company.get_company()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            path = to_pdf(self._report(), company, os.path.join(
-                tempfile.gettempdir(),
-                f"purchase_{self._purchase['id']}_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Print failed", str(exc))
+        open_as_pdf(self, self._report(), self._ctx.company.get_company(),
+                    f"purchase_{self._purchase['id']}")
 
 
 class PurchaseEditDialog(QDialog):
@@ -454,17 +401,14 @@ class PurchaseEditDialog(QDialog):
 
         self.supplier = QComboBox()
         self.supplier.addItem("(no supplier)", None)
-        want = data.get("supplier_id")
-        sel = 0
         try:
             sups = controller.active_suppliers()
         except Exception:
             sups = []
-        for i, s in enumerate(sups, start=1):
+        for s in sups:
             self.supplier.addItem(s["name"], s["id"])
-            if s["id"] == want:
-                sel = i
-        self.supplier.setCurrentIndex(sel)
+        select_record(self.supplier, data.get("supplier_id"),
+                      data.get("supplier_name") or "")
         form.addRow("Supplier", self.supplier)
 
         self.date = QDateEdit()
@@ -504,8 +448,8 @@ class PurchaseEditDialog(QDialog):
         if self._updating:
             return
         mu = self._mu or 100
-        disc = round(self.bill_disc.value() * mu)
-        tax = round(self.adv_tax.value() * mu)
+        disc = money.to_minor(self.bill_disc.value(), mu)
+        tax = money.to_minor(self.adv_tax.value(), mu)
         self._total_minor = self._subtotal_minor - disc + tax
         self.total_lbl.setText(self.controller.fmt(self._total_minor))
         # if the paid amount now exceeds the total, pull it down to the total
@@ -647,11 +591,7 @@ class SupplierReturnsDialog(QDialog):
         self.del_btn.setEnabled(sel and current_session.can("record.delete"))
 
     def _selected_id(self):
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        it = self.table.item(row, 0)
-        return it.data(Qt.UserRole) if it else None
+        return selected_row_id(self.table)
 
     def _view(self) -> None:
         rid = self._selected_id()

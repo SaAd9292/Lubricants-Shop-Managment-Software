@@ -4,32 +4,20 @@ from __future__ import annotations
 from typing import Any
 
 from ..app_context import AppContext
-from ..core import money
-from ..core.exceptions import LubriPosError
-from ..core.logging_config import get_logger
-from ..core.session import current_session
 from ..services.product_service import ProductService
 from ..services.purchase_service import PurchaseService
 from ..services.supplier_service import SupplierService
+from .base_controller import BaseController
 
-log = get_logger(__name__)
 
+class PurchaseController(BaseController):
+    _subject = "Purchase"
 
-class PurchaseController:
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.purchases = PurchaseService(ctx.db, ctx.audit)
         self.products = ProductService(ctx.db, ctx.audit)
         self.suppliers = SupplierService(ctx.db, ctx.audit)
-
-    # -- currency -----------------------------------------------------
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(minor, sym, mu)
 
     # -- lookups for the dialog --------------------------------------
     def active_suppliers(self) -> list[dict]:
@@ -55,20 +43,19 @@ class PurchaseController:
         tax (decimal) = advance/withholding tax as an actual amount, added after
         the discount. amount_paid (decimal) = paid to the supplier now; None means
         paid in full."""
-        _, mu = self.currency()
         items: list[dict[str, Any]] = []
         try:
             for ln in lines:
                 items.append({
                     "product_id": ln["product_id"],
                     "qty": int(ln["qty"]),
-                    "unit_cost_minor": money.to_minor(ln["unit_cost"], mu),
-                    "discount_minor": money.to_minor(ln.get("discount") or 0, mu),
+                    "unit_cost_minor": self.to_minor(ln["unit_cost"]),
+                    "discount_minor": self.to_minor(ln.get("discount") or 0),
                 })
             amount_paid_minor = (None if amount_paid is None
-                                 else money.to_minor(amount_paid, mu))
-            discount_minor = money.to_minor(discount or 0, mu)
-            tax_minor = money.to_minor(tax or 0, mu)
+                                 else self.to_minor(amount_paid))
+            discount_minor = self.to_minor(discount or 0)
+            tax_minor = self.to_minor(tax or 0)
         except (ValueError, ArithmeticError, KeyError):
             return False, "Invalid line data (check quantities, costs, discounts, tax, amount paid).", None
 
@@ -87,11 +74,10 @@ class PurchaseController:
         """Edit a purchase header (supplier/date/bill no/note/amount paid/bill
         discount/advance tax) — admin only. Decimal amounts. Returns
         (ok, msg, purchase_id)."""
-        _, mu = self.currency()
         try:
-            amt = None if amount_paid is None else money.to_minor(amount_paid, mu)
-            disc = None if discount is None else money.to_minor(discount, mu)
-            tx = None if tax is None else money.to_minor(tax, mu)
+            amt = None if amount_paid is None else self.to_minor(amount_paid)
+            disc = None if discount is None else self.to_minor(discount)
+            tx = None if tax is None else self.to_minor(tax)
         except (ValueError, ArithmeticError):
             return False, "Invalid amount.", None
 
@@ -109,14 +95,13 @@ class PurchaseController:
         """Return goods to a supplier (debit note) — admin only. lines:
         [{product_id, qty, unit_cost (decimal)}]. Reduces stock and the supplier
         payable. Returns (ok, msg, {return_id, total_minor})."""
-        _, mu = self.currency()
         items: list[dict[str, Any]] = []
         try:
             for ln in lines:
                 items.append({
                     "product_id": ln["product_id"],
                     "qty": int(ln["qty"]),
-                    "unit_cost_minor": money.to_minor(ln["unit_cost"], mu),
+                    "unit_cost_minor": self.to_minor(ln["unit_cost"]),
                 })
         except (ValueError, ArithmeticError, KeyError):
             return False, "Invalid line data (check quantities and costs).", None
@@ -152,16 +137,3 @@ class PurchaseController:
         return self._guarded(
             lambda uid: self.purchases.delete_purchase(purchase_id, user_id=uid)
             or purchase_id, "record.delete")
-
-    def _guarded(self, op, perm: str | None = None):
-        """perm=None is admin-only (new purchases); edits/returns/deletes pass the
-        matching app-wide action grant instead."""
-        try:
-            user = (current_session.require_permission(perm) if perm
-                    else current_session.require_role("admin"))
-            return True, "ok", op(user.id)
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Purchase operation failed")
-            return False, f"Unexpected error: {exc}", None

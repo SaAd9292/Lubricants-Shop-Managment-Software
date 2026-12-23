@@ -6,13 +6,7 @@ with Print/PDF and Excel export.
 """
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-from pathlib import Path
-
-from PySide6.QtCore import QDate, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView,
@@ -23,7 +17,7 @@ from PySide6.QtWidgets import (
 from ..app_context import AppContext
 from ..controllers.payable_controller import PayableController
 from ..core.session import current_session
-from ..reports.report_exporter import to_pdf, to_xlsx
+from .list_common import export_report, select_record, selected_row_id
 
 _COLS = ["Date", "Supplier", "Amount", "Method", "Note"]
 # Supplier payments are Cash-only now; this list is just the edit-dialog picker.
@@ -139,17 +133,13 @@ class SupplierPaymentsDialog(QDialog):
         self.total_lbl.setText(f"{len(self._rows)} payment(s)  ·  total {fmt(data['total'])}")
         self._sync_btns()
 
+    def _selected_id(self) -> int | None:
+        return selected_row_id(self.table)
+
     def _sync_btns(self) -> None:
         on = self._is_admin and self.table.currentRow() >= 0
         self.edit_btn.setEnabled(on)
         self.reverse_btn.setEnabled(on)
-
-    def _selected_id(self):
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        it = self.table.item(row, 0)
-        return it.data(Qt.UserRole) if it else None
 
     def _reverse(self) -> None:
         pid = self._selected_id()
@@ -219,25 +209,8 @@ class SupplierPaymentsDialog(QDialog):
         }
 
     def _export(self, fmt: str) -> None:
-        company = self.ctx.company.get_company()
-        report = self._report()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            if fmt == "xlsx":
-                from PySide6.QtWidgets import QFileDialog
-                suggested = str(Path.home() / f"supplier_payments_{stamp}.xlsx")
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self, "Save payments as", suggested, "Excel files (*.xlsx)")
-                if not chosen:
-                    return
-                path = to_xlsx(report, company, chosen)
-                QMessageBox.information(self, "Exported", f"Saved to:\n{path}")
-            else:
-                path = to_pdf(report, company, os.path.join(
-                    tempfile.gettempdir(), f"supplier_payments_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
+        export_report(self, self._report(), self.ctx.company.get_company(), fmt,
+                      "supplier_payments", "payments")
 
 
 class SupplierPaymentEditDialog(QDialog):
@@ -256,15 +229,10 @@ class SupplierPaymentEditDialog(QDialog):
             rows = controller.list(only_outstanding=False)["rows"]
         except Exception:
             rows = []
-        want = detail.get("supplier_id")
-        sel = 0
-        for i, s in enumerate(rows):
+        for s in rows:
             self.supplier.addItem(s["name"], s["id"])
-            if s["id"] == want:
-                sel = i
-        if not rows:   # fall back so the current supplier is at least shown
-            self.supplier.addItem(detail.get("supplier_name") or "(supplier)", want)
-        self.supplier.setCurrentIndex(sel)
+        select_record(self.supplier, detail.get("supplier_id"),
+                      detail.get("supplier_name") or "")
         form.addRow("Supplier", self.supplier)
 
         sym, self._mu = controller.currency()

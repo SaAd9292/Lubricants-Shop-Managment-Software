@@ -8,21 +8,33 @@ Creating a purchase is a SINGLE atomic transaction:
 If anything fails, the whole thing rolls back — stock can never end up
 inconsistent with the recorded purchase.
 
-Purchases are immutable history (no edit/delete in this version); corrections
-are made by recording a new purchase.
+A purchase's header (date, supplier, bill discount/tax, amount paid) can be edited;
+its lines cannot, because they moved stock and prices. To fix a line, delete the
+purchase (which reverses the stock) and enter it again.
 """
 from __future__ import annotations
 
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, midday_timestamp, where_sql
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
-from ..core.money import apply_markup
+from ..core.money import apply_markup, div_half_up
 from ..database.connection import Database
 from .audit_service import AuditService
+from .product_service import record_price_change
 
 log = get_logger(__name__)
+
+
+def _qty_by_product(rows) -> dict[int, int]:
+    """Total quantity per product across lines, so a product that appears on two
+    lines is checked against stock once, on its full quantity."""
+    totals: dict[int, int] = {}
+    for r in rows:
+        if r["product_id"] is not None:
+            totals[r["product_id"]] = totals.get(r["product_id"], 0) + r["qty"]
+    return totals
 
 
 class PurchaseService:
@@ -123,29 +135,29 @@ class PurchaseService:
                 # already qty*cost - line discount) divided by qty and rounded to
                 # a whole minor unit. The whole-bill discount is a general saving
                 # not attributable to one product, so it does NOT change cost.
-                # integer half-up, matching core.money ROUND_HALF_UP (Python
-                # round() uses banker rounding on a binary float)
-                eff_unit_cost = (line["line_total_minor"] + line["qty"] // 2) // line["qty"]
+                eff_unit_cost = div_half_up(line["line_total_minor"], line["qty"])
                 #
                 # MARKUP PRICING: if the product carries a markup (> 0), the sale
                 # price is auto-derived from the new cost (cost * (1 + markup)),
                 # rounded to the nearest whole currency unit. markup 0 means the
                 # sale price is manual and left untouched.
                 markup = markups.get(line["product_id"], 0)
+                before = conn.execute(
+                    "SELECT purchase_price_minor, sale_price_minor FROM products "
+                    "WHERE id = ?", (line["product_id"],)).fetchone()
+                new_sale = before["sale_price_minor"]
                 if markup > 0:
                     new_sale = apply_markup(
                         eff_unit_cost, markup, round_to_minor=minor_units)
-                    conn.execute(
-                        "UPDATE products SET stock_qty = stock_qty + ?, "
-                        "purchase_price_minor = ?, sale_price_minor = ? WHERE id = ?",
-                        (line["qty"], eff_unit_cost, new_sale, line["product_id"]),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE products SET stock_qty = stock_qty + ?, "
-                        "purchase_price_minor = ? WHERE id = ?",
-                        (line["qty"], eff_unit_cost, line["product_id"]),
-                    )
+                conn.execute(
+                    "UPDATE products SET stock_qty = stock_qty + ?, "
+                    "purchase_price_minor = ?, sale_price_minor = ? WHERE id = ?",
+                    (line["qty"], eff_unit_cost, new_sale, line["product_id"]),
+                )
+                # keep the price list "as of" a date in step with the live price
+                if (eff_unit_cost, new_sale) != tuple(before):
+                    record_price_change(conn, line["product_id"], eff_unit_cost,
+                                        new_sale, user_id=user_id)
 
         self.audit.record(action="PURCHASE", user_id=user_id, entity_type="purchase",
                           entity_id=purchase_id,
@@ -175,14 +187,14 @@ class PurchaseService:
                 "SELECT product_id, qty FROM purchase_items WHERE purchase_id = ?",
                 (purchase_id,)).fetchall()
             # pre-check: reversing must not take any product's stock negative
-            for it in items:
+            for pid, qty in _qty_by_product(items).items():
                 prow = conn.execute(
                     "SELECT name, stock_qty FROM products WHERE id = ?",
-                    (it["product_id"],)).fetchone()
-                if prow is not None and it["qty"] > prow["stock_qty"]:
+                    (pid,)).fetchone()
+                if prow is not None and qty > prow["stock_qty"]:
                     raise ValidationError(
                         f"Can't delete: '{prow['name']}' has only {prow['stock_qty']} "
-                        f"in stock but this purchase added {it['qty']} — some have "
+                        f"in stock but this purchase added {qty} — some have "
                         "already been sold. Reverse those sales or adjust stock first.")
             for it in items:
                 conn.execute(
@@ -244,9 +256,7 @@ class PurchaseService:
         if purchase_date is None:
             new_date = row["purchase_date"]
         else:
-            pd = purchase_date.strip()
-            ensure_not_future(pd, label="purchase date")
-            new_date = f"{pd} 12:00:00" if len(pd) == 10 else pd
+            new_date = midday_timestamp(purchase_date, label="purchase date")
         new_inv = row["supplier_invoice_no"] if supplier_invoice_no is None \
             else ((supplier_invoice_no or "").strip() or None)
         new_notes = row["notes"] if notes is None else ((notes or "").strip() or None)
@@ -303,18 +313,18 @@ class PurchaseService:
 
         with self.db.transaction() as conn:
             # pre-check stock: can't return more than is on hand
-            picked = []
-            for line in norm:
+            names: dict[int, str] = {}
+            for pid, qty in _qty_by_product(norm).items():
                 prow = conn.execute(
                     "SELECT name, stock_qty FROM products WHERE id = ?",
-                    (line["product_id"],)).fetchone()
+                    (pid,)).fetchone()
                 if prow is None:
-                    raise NotFoundError(f"Product {line['product_id']} not found")
-                if line["qty"] > prow["stock_qty"]:
+                    raise NotFoundError(f"Product {pid} not found")
+                if qty > prow["stock_qty"]:
                     raise ValidationError(
-                        f"Can't return {line['qty']} of '{prow['name']}' — only "
+                        f"Can't return {qty} of '{prow['name']}' — only "
                         f"{prow['stock_qty']} in stock.")
-                picked.append((line, prow["name"]))
+                names[pid] = prow["name"]
 
             cur = conn.execute(
                 "INSERT INTO purchase_returns (supplier_id, purchase_id, return_date, "
@@ -323,12 +333,12 @@ class PurchaseService:
                 (supplier_id, purchase_id, return_date, total, notes, user_id))
             return_id = cur.lastrowid
 
-            for line, name in picked:
+            for line in norm:
                 conn.execute(
                     "INSERT INTO purchase_return_items (return_id, product_id, "
                     "product_name, qty, unit_cost_minor, line_total_minor) "
                     "VALUES (?,?,?,?,?,?)",
-                    (return_id, line["product_id"], name, line["qty"],
+                    (return_id, line["product_id"], names[line["product_id"]], line["qty"],
                      line["unit_cost_minor"], line["line_total_minor"]))
                 conn.execute(
                     "UPDATE products SET stock_qty = stock_qty - ? WHERE id = ?",
@@ -369,14 +379,10 @@ class PurchaseService:
     def list_purchase_returns(self, *, supplier_id: int | None = None,
                              date_from: str | None = None,
                              date_to: str | None = None) -> dict[str, Any]:
-        clauses, params = [], []
+        clauses, params = date_range("pr.return_date", date_from, date_to)
         if supplier_id:
             clauses.append("pr.supplier_id = ?"); params.append(supplier_id)
-        if date_from:
-            clauses.append("pr.return_date >= ?"); params.append(date_from)
-        if date_to:
-            clauses.append("pr.return_date <= ?"); params.append(date_to + " 23:59:59")
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = where_sql(clauses)
         rows = [dict(r) for r in self.db.query(
             f"""SELECT pr.id, substr(pr.return_date,1,16) AS date, pr.total_minor,
                    COALESCE(s.name,'(removed)') AS supplier_name, pr.notes,
@@ -416,8 +422,8 @@ class PurchaseService:
             raise NotFoundError(f"Purchase return {return_id} not found")
         sets, params = [], []
         if return_date is not None:
-            ensure_not_future(return_date, label="return date")
-            sets.append("return_date = ?"); params.append(return_date)
+            sets.append("return_date = ?")
+            params.append(midday_timestamp(return_date, label="return date"))
         if notes is not None:
             sets.append("notes = ?"); params.append(notes or None)
         if sets:
@@ -440,17 +446,11 @@ class PurchaseService:
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
-        clauses, params = [], []
+        clauses, params = date_range("p.purchase_date", date_from, date_to)
         if supplier_id:
             clauses.append("p.supplier_id = ?")
             params.append(supplier_id)
-        if date_from:
-            clauses.append("p.purchase_date >= ?")
-            params.append(date_from)
-        if date_to:
-            clauses.append("p.purchase_date <= ?")
-            params.append(date_to + " 23:59:59")
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = where_sql(clauses)
         direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
 
         total = self.db.query_one(

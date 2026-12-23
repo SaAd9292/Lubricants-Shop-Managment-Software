@@ -12,11 +12,11 @@ cash-in-hand.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QDate, QEvent, QStringListModel
+from PySide6.QtCore import Qt, QDate, QEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QComboBox, QCompleter, QDateEdit, QDialog,
+    QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
     QDoubleSpinBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QMessageBox, QPushButton, QSpinBox, QTableWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -24,6 +24,9 @@ from ..app_context import AppContext
 from ..core import money
 from ..controllers.sale_controller import SaleController
 from ..ui.native_style import native_qss
+from .entry_common import (
+    ALL_ROWS, ProductEntryMixin, fill_cart, load_type_ahead, type_ahead,
+)
 
 CART_COLS = ["Product", "Qty", "Refund", "Line total", ""]
 
@@ -38,7 +41,7 @@ REFUND_METHODS = [
 ]
 
 
-class NoReceiptReturnDialog(QDialog):
+class NoReceiptReturnDialog(ProductEntryMixin, QDialog):
     """Build one or more unlinked return lines, then record them in a single
     return."""
 
@@ -49,7 +52,6 @@ class NoReceiptReturnDialog(QDialog):
         self.controller = controller
         self._cart: list[dict] = []          # {product_id, name, qty, refund_minor}
         self._name_index: dict[str, dict] = {}
-        self.result_data: dict | None = None
         self.setWindowTitle("Return without receipt")
         self.setMinimumWidth(720)
         self._build_ui()
@@ -112,11 +114,7 @@ class NoReceiptReturnDialog(QDialog):
         self.cust.setFixedHeight(ROW_H)
         self.cust.setPlaceholderText("Customer (required to credit the account)")
         self._cust_index: dict[str, int] = {}
-        self._cust_completer = QCompleter(self)
-        self._cust_completer.setCaseSensitivity(Qt.CaseInsensitive)
-        self._cust_completer.setFilterMode(Qt.MatchContains)
-        self._cust_completer.setCompletionMode(QCompleter.PopupCompletion)
-        self.cust.setCompleter(self._cust_completer)
+        self._cust_completer = type_ahead(self, self.cust)
         self._refresh_customers()
         self._cust_label = QLabel("Customer")
         self._cust_label.setFixedHeight(ROW_H)
@@ -138,13 +136,7 @@ class NoReceiptReturnDialog(QDialog):
         self.prod = QLineEdit()
         self.prod.setFixedHeight(ROW_H)
         self.prod.setPlaceholderText("Type product name…")
-        self._suggest = QCompleter(self)
-        self._suggest.setCaseSensitivity(Qt.CaseInsensitive)
-        self._suggest.setFilterMode(Qt.MatchContains)
-        self._suggest.setCompletionMode(QCompleter.PopupCompletion)
-        self._suggest.setMaxVisibleItems(10)
-        self.prod.setCompleter(self._suggest)
-        self._suggest.activated[str].connect(self._on_pick)
+        self._suggest = type_ahead(self, self.prod, self._on_pick)
         self.prod.installEventFilter(self)
         self.qty = QSpinBox()
         self.qty.setRange(1, 1_000_000)
@@ -256,20 +248,8 @@ class NoReceiptReturnDialog(QDialog):
         self.prod.setFocus()
 
     def _refresh_customers(self) -> None:
-        try:
-            rows = self.controller.search_customers("", 100000)
-        except TypeError:
-            rows = self.controller.search_customers("")
-        except Exception:
-            rows = []
-        self._cust_index = {}
-        names: list[str] = []
-        for c in rows:
-            key = (c.get("name") or "").lower()
-            if key and key not in self._cust_index:
-                self._cust_index[key] = c["id"]
-                names.append(c["name"])
-        self._cust_completer.setModel(QStringListModel(names, self._cust_completer))
+        self._cust_index = load_type_ahead(
+            self._cust_completer, self.controller.search_customers("", ALL_ROWS))
 
     def _on_method_changed(self) -> None:
         is_ledger = self.method.currentData() == "Ledger"
@@ -277,47 +257,9 @@ class NoReceiptReturnDialog(QDialog):
             w.setVisible(is_ledger)
 
     # -- product lookup ----------------------------------------------
-    def _refresh_products(self) -> None:
-        try:
-            rows = self.controller.search_products("", None, 100000)
-        except TypeError:
-            rows = self.controller.search_products("")
-        self._name_index = {}
-        names: list[str] = []
-        for p in rows:
-            key = (p["name"] or "").lower()
-            if key and key not in self._name_index:
-                self._name_index[key] = p
-                names.append(p["name"])
-        self._suggest.setModel(QStringListModel(names, self._suggest))
-
-    def _current_product(self) -> dict | None:
-        return self._name_index.get(self.prod.text().strip().lower())
-
     def _mu(self) -> int:
         _, mu = self.controller.currency()
         return mu or 100
-
-    def _pieces(self) -> int:
-        """Entered quantity converted to pieces (carton → × units-per-carton)."""
-        entered = int(self.qty.value())
-        if self.unit.currentData() == "carton":
-            p = self._current_product()
-            upc = max(1, int((p or {}).get("units_per_carton") or 1))
-            return entered * upc
-        return entered
-
-    def _update_unit_hint(self) -> None:
-        """Show the carton size (pieces per carton) of the selected product next
-        to the unit selector, so the operator knows what a carton means."""
-        p = self._current_product()
-        upc = int((p or {}).get("units_per_carton") or 1)
-        if upc > 1:
-            self.unit_hint.setText(f"1 carton = {upc} pcs")
-        elif self.unit.currentData() == "carton":
-            self.unit_hint.setText("(not sold in cartons)")
-        else:
-            self.unit_hint.setText("")
 
     def _on_unit_changed(self) -> None:
         self._update_unit_hint()
@@ -345,10 +287,7 @@ class NoReceiptReturnDialog(QDialog):
         if (obj is self.prod and event.type() == QEvent.KeyPress
                 and event.key() in (Qt.Key_Return, Qt.Key_Enter)):
             if self._current_product() is not None:
-                self._update_unit_hint()
-                self._sync_refund_default()
-                self.qty.setFocus()
-                self.qty.selectAll()
+                self._on_pick(self.prod.text())
                 return True
         return super().eventFilter(obj, event)
 
@@ -382,21 +321,9 @@ class NoReceiptReturnDialog(QDialog):
         self.prod.setFocus()
 
     def _render_cart(self) -> None:
-        self.cart.setRowCount(len(self._cart))
-        for r, ln in enumerate(self._cart):
-            cells = [
-                ln["name"], str(ln["qty"]),
-                self.controller.fmt(ln["refund_minor"]),
-                self.controller.fmt(ln["refund_minor"]), "✕",
-            ]
-            for c, val in enumerate(cells):
-                item = QTableWidgetItem(val)
-                if c in (1, 2, 3):
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 4:
-                    item.setTextAlignment(Qt.AlignCenter)
-                    item.setForeground(Qt.red)
-                self.cart.setItem(r, c, item)
+        fill_cart(self.cart, [
+            [ln["name"], str(ln["qty"]), self.controller.fmt(ln["refund_minor"]),
+             self.controller.fmt(ln["refund_minor"])] for ln in self._cart])
 
     def _on_cell(self, row: int, col: int) -> None:
         if col == len(CART_COLS) - 1 and 0 <= row < len(self._cart):
@@ -419,7 +346,8 @@ class NoReceiptReturnDialog(QDialog):
         method = self.method.currentData()
         credit_customer_id = None
         if method == "Ledger":
-            credit_customer_id = self._cust_index.get(self.cust.text().strip().lower())
+            customer = self._cust_index.get(self.cust.text().strip().lower())
+            credit_customer_id = customer["id"] if customer else None
             if credit_customer_id is None:
                 QMessageBox.information(
                     self, "Pick a customer",
@@ -442,11 +370,10 @@ class NoReceiptReturnDialog(QDialog):
             return_date=self.ret_date.date().toString("yyyy-MM-dd"),
             credit_customer_id=credit_customer_id)
         if ok:
-            self.result_data = data
             QMessageBox.information(
                 self, "Return recorded",
                 f"Stock restored and {self.controller.fmt(data['refund_minor'])} "
-                f"refunded via {method}.")
+                f"{how}.")
             self.accept()
         else:
             QMessageBox.warning(self, "Could not record return", msg)

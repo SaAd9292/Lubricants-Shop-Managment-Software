@@ -5,19 +5,21 @@ from datetime import datetime
 from typing import Any
 
 from ..app_context import AppContext
-from ..core import money
 from ..core.logging_config import get_logger
 from ..reports.report_exporter import to_pdf, to_xlsx
 from ..services.product_service import ProductService
 from ..services.report_service import ReportService
 from ..services.taxonomy_service import TaxonomyService
+from .base_controller import BaseController
 
 log = get_logger(__name__)
 
 
-class ReportController:
+class ReportController(BaseController):
+    _subject = "Report"
+
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.reports = ReportService(ctx.db)
         self.taxonomy = TaxonomyService(ctx.db)
         self.products = ProductService(ctx.db)
@@ -29,15 +31,6 @@ class ReportController:
 
     def all_products(self) -> list[dict]:
         return self.products.list_products(only_active=True, limit=100000)["rows"]
-
-    # -- currency -----------------------------------------------------
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(int(minor or 0), sym, mu)
 
     # -- build --------------------------------------------------------
     def build(self, key: str, date_from: str, date_to: str,

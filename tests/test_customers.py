@@ -70,18 +70,7 @@ def main() -> int:
           "Engine Oil qty 3 across 2 visits")
     check("Gear Oil" in prods, "Gear Oil in history")
     check(hist["total_spent"] == 20000 + 18000, "total spent = 20000 + 18000")
-    check("Engine Oil" in cs.last_products(a), "last_products lists Engine Oil")
-
-    print("\n[customers] reorder list = live active products")
-    pp = cs.purchased_products(a)
-    names = {x["name"] for x in pp}
-    check("Engine Oil" in names and "Gear Oil" in names, "purchased_products lists both")
-    check(all("id" in x and "sale_price_minor" in x and "stock_qty" in x for x in pp),
-          "reorder rows carry id/price/stock for add-to-cart")
     ctx.db.execute("UPDATE products SET is_active=0 WHERE id=?", (pb,))
-    names2 = {x["name"] for x in cs.purchased_products(a)}
-    check("Gear Oil" not in names2 and "Engine Oil" in names2,
-          "inactive product excluded from reorder list")
 
     print("\n[customers] search + manage")
     check(a in [x["id"] for x in cs.search_min("Bilal")], "search by name")

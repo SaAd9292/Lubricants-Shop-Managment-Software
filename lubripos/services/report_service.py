@@ -1,4 +1,4 @@
-"""Reporting engine: 8 reports, one uniform output shape.
+"""Reporting engine: every report, one uniform output shape.
 
 Every method returns a dict:
   {key, title, subtitle, columns:[{key,label,align,money}], rows:[{...}], summary:[...]}
@@ -17,6 +17,7 @@ from ..core.logging_config import get_logger
 from ..core.packs import split_packs
 from ..database.connection import Database
 from .cash_service import CashService
+from .margin import returned_totals, sales_margin
 
 log = get_logger(__name__)
 
@@ -389,6 +390,16 @@ class ReportService:
         }
 
     # ---- Cash in Hand Ledger (cash book) ---------------------------
+    def _money_formatter(self):
+        """fmt(minor) -> text in the shop's currency, for rows that mix blanks and
+        amounts (the exporter formats plain money columns itself)."""
+        c = self.db.query_one(
+            "SELECT currency_symbol s, currency_minor_units mu "
+            "FROM company_settings WHERE id = 1")
+        sym = (c["s"] if c else None) or "Rs"
+        mu = (c["mu"] if c else None) or 100
+        return lambda v: format_money(int(v or 0), sym, mu)
+
     def cash_ledger(self, date_from: str, date_to: str) -> dict[str, Any]:
         """A printable cash book: opening balance, every individual cash movement
         in the range (cash sales & recoveries IN; refunds, expenses, purchase &
@@ -399,14 +410,7 @@ class ReportService:
         opening = cash.opening_before(df)
         moves = cash.movements(df, dt)
 
-        crow = self.db.query_one(
-            "SELECT currency_symbol s, currency_minor_units mu "
-            "FROM company_settings WHERE id = 1")
-        sym = (crow["s"] if crow else None) or "Rs"
-        mu = (crow["mu"] if crow else None) or 100
-
-        def fmt(v):
-            return format_money(int(v or 0), sym, mu)
+        fmt = self._money_formatter()
 
         rows = [{"date": df, "details": "Opening balance",
                  "cash_in": "", "cash_out": "", "balance": fmt(opening)}]
@@ -452,14 +456,7 @@ class ReportService:
         cash = CashService(self.db)
         opening = cash.opening_before(df)
 
-        crow = self.db.query_one(
-            "SELECT currency_symbol s, currency_minor_units mu "
-            "FROM company_settings WHERE id = 1")
-        sym = (crow["s"] if crow else None) or "Rs"
-        mu = (crow["mu"] if crow else None) or 100
-
-        def fmt(v):
-            return format_money(int(v or 0), sym, mu)
+        fmt = self._money_formatter()
 
         rows = [{"date": df, "cash_in": "", "cash_out": "",
                  "net": "Opening", "balance": fmt(opening)}]
@@ -601,12 +598,7 @@ class ReportService:
         discounts = sales_agg["disc"]
         # Returns in the range reduce both revenue and its COGS, so the profit
         # impact is the returned MARGIN. Net profit and margin are shown net of it.
-        ret = self.db.query_one(
-            """SELECT COALESCE(SUM(sri.line_total_minor),0) AS rev,
-                  COALESCE(SUM(sri.unit_cost_minor * sri.qty),0) AS cost
-               FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id
-               WHERE sr.return_date BETWEEN ? AND ?""", (lo, hi))
-        ret_rev, ret_cost = ret["rev"], ret["cost"]
+        ret_rev, ret_cost = returned_totals(self.db, lo, hi)
         net = gross - discounts - (ret_rev - ret_cost)
         return {
             "key": "profit", "title": "Profit Report", "subtitle": f"{date_from} to {date_to}",
@@ -925,16 +917,9 @@ class ReportService:
 
         # gross profit on the sales in range (line total - snapshot cost), net of
         # the margin on anything returned
-        sale_margin = self.db.query_one(
-            """SELECT COALESCE(SUM(si.line_total_minor - si.unit_cost_minor*si.qty),0) m
-               FROM sale_items si JOIN sales s ON s.id = si.sale_id
-               WHERE si.product_id = ? AND s.status='completed'
-                 AND s.sale_date BETWEEN ? AND ?""", (product_id, lo, hi))["m"]
-        ret_margin = self.db.query_one(
-            """SELECT COALESCE(SUM(sri.line_total_minor - sri.unit_cost_minor*sri.qty),0) m
-               FROM sale_return_items sri JOIN sale_returns sr ON sr.id = sri.return_id
-               WHERE sri.product_id = ? AND sr.return_date BETWEEN ? AND ?""",
-            (product_id, lo, hi))["m"]
+        sale_margin = sales_margin(self.db, lo, hi, product_id=product_id)
+        ret_rev, ret_cost = returned_totals(self.db, lo, hi, product_id=product_id)
+        ret_margin = ret_rev - ret_cost
         total_in = sum(m["qty_in"] or 0 for m in moves)
         total_out = sum(m["qty_out"] or 0 for m in moves)
 

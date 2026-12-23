@@ -27,8 +27,8 @@ from ..core.session import current_session
 from ..ui.toast import show_toast
 from ..ui.widgets import DataTable
 from .expense_edit_dialog import ExpenseEditDialog
+from .list_common import PagedListMixin
 
-PAGE_SIZE = 25
 COLUMNS = ["Date", "Category", "Amount", "Description", "By"]
 
 
@@ -132,7 +132,7 @@ class ExpensesView(QWidget):
         self.again_btn.setMinimumHeight(38)
         self.again_btn.setAutoDefault(False)
         self.again_btn.setDefault(False)
-        self.again_btn.clicked.connect(lambda: self._record(again=True))
+        self.again_btn.clicked.connect(lambda: self._record())
         bar.addWidget(self.again_btn)
         self.record_btn = QPushButton("Record expense")
         self.record_btn.setObjectName("Success")
@@ -175,12 +175,12 @@ class ExpensesView(QWidget):
                 if i < len(self._order) - 1:
                     self._order[i + 1].setFocus()
                 else:
-                    self._record(again=True)
+                    self._record()
                 return True        # consume: don't let it trigger anything else
         return super().eventFilter(obj, event)
 
     # -- record -------------------------------------------------------
-    def _record(self, again: bool = False) -> None:
+    def _record(self) -> None:
         if not self.category.currentText().strip():
             QMessageBox.information(self, "Pick a category",
                                     "Choose or add a category first.")
@@ -211,9 +211,11 @@ class ExpensesView(QWidget):
         ExpenseHistoryDialog(self.controller, self).exec()
 
 
-class ExpenseHistoryDialog(QDialog):
+class ExpenseHistoryDialog(PagedListMixin, QDialog):
     """The full expense list: search + category + date filters, pagination, a
     running filtered total, and inline Edit / Delete per row."""
+
+    row_noun = "expenses"
 
     def __init__(self, controller: ExpenseController, parent=None) -> None:
         super().__init__(parent)
@@ -225,8 +227,6 @@ class ExpenseHistoryDialog(QDialog):
         self.setSizeGripEnabled(True)
         self.setMinimumSize(760, 420)
         self.resize(900, 580)
-        self._page = 0
-        self._total = 0
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(200)
@@ -301,17 +301,7 @@ class ExpenseHistoryDialog(QDialog):
         self.sum_label.setStyleSheet("font-weight:700;")
         footer.addWidget(self.sum_label)
         footer.addStretch(1)
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     def _fill_categories(self) -> None:
@@ -319,16 +309,6 @@ class ExpenseHistoryDialog(QDialog):
         self.f_category.addItem("All categories", None)
         for c in self.controller.categories():
             self.f_category.addItem(c["name"], c["name"])
-
-    def _on_date_toggle(self) -> None:
-        on = self.f_bydate.isChecked()
-        self.f_from.setEnabled(on)
-        self.f_to.setEnabled(on)
-        self._reset_and_reload()
-
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
 
     def _reload(self) -> None:
         date_from = date_to = None
@@ -339,7 +319,7 @@ class ExpenseHistoryDialog(QDialog):
             search=self.search.text(),
             category=self.f_category.currentData(),
             date_from=date_from, date_to=date_to,
-            limit=PAGE_SIZE, offset=self._page * PAGE_SIZE,
+            limit=self.page_size, offset=self._page * self.page_size,
         )
         self._total = result["total"]
         self._populate(result["rows"])
@@ -369,30 +349,6 @@ class ExpenseHistoryDialog(QDialog):
         has = self.table.currentRow() >= 0
         self.edit_btn.setEnabled(has and current_session.can("record.edit"))
         self.delete_btn.setEnabled(has and current_session.can("record.delete"))
-
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(
-            f"Page {self._page + 1} of {pages}   ({self._total} expenses)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
-    def _selected_id(self):
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
 
     def _edit_selected(self) -> None:
         eid = self._selected_id()

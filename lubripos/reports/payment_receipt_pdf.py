@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from xml.sax.saxutils import escape
+
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -53,11 +55,11 @@ def generate_payment_receipt_pdf(*, payment: dict[str, Any],
     big = ParagraphStyle("big", parent=ss["Normal"], fontName="Helvetica-Bold",
                          fontSize=11, alignment=TA_RIGHT, leading=14)
 
-    story: list = [Paragraph(company.get("shop_name") or "Penguix", shop)]
+    story: list = [Paragraph(escape(company.get("shop_name") or "Penguix"), shop)]
     if company.get("address"):
-        story.append(Paragraph(company["address"], center))
+        story.append(Paragraph(escape(company["address"]), center))
     if company.get("phone"):
-        story.append(Paragraph("Tel: " + company["phone"], center))
+        story.append(Paragraph("Tel: " + escape(company["phone"]), center))
     story += [Spacer(1, 4), Paragraph("PAYMENT RECEIPT", title), Spacer(1, 3), _rule()]
 
     method = payment.get("method") or "-"
@@ -74,7 +76,7 @@ def generate_payment_receipt_pdf(*, payment: dict[str, Any],
     if payment.get("notes"):
         rows.append(("Note:", payment["notes"]))
     for label, val in rows:
-        story.append(Paragraph(f"<b>{label}</b> {val}", normal))
+        story.append(Paragraph(f"<b>{label}</b> {escape(str(val))}", normal))
 
     story += [Spacer(1, 4), _rule(),
               Paragraph("Amount paid:  " + fmt(payment["amount_minor"]), big)]

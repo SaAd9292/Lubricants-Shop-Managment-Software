@@ -16,6 +16,8 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from xml.sax.saxutils import escape
+
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import A4, landscape
@@ -150,7 +152,7 @@ def _multi_pdf(story, report, symbol, mu, cell, with_cards, avail=760):
             line = []
             for c in cols:
                 val = row.get(c["key"])
-                txt = money(val) if c.get("money") else ("" if val is None else str(val))
+                txt = money(val) if c.get("money") else ("" if val is None else escape(str(val)))
                 line.append(Paragraph(txt, cell))
             data.append(line)
         if len(data) == 1:
@@ -179,7 +181,7 @@ def _multi_pdf(story, report, symbol, mu, cell, with_cards, avail=760):
         # keep the section heading with its table so a section never breaks across
         # pages (if a section is taller than a whole page, ReportLab still flows it)
         story.append(KeepTogether([
-            Paragraph(f"<b>{sec['name']}</b>", hsec), tbl, Spacer(1, 4)]))
+            Paragraph(f"<b>{escape(str(sec['name']))}</b>", hsec), tbl, Spacer(1, 4)]))
 
     if not with_cards:
         summ_rows = []
@@ -223,9 +225,9 @@ def to_pdf(report: dict[str, Any], company: dict[str, Any], output_path: str | P
         title=report["title"],
     )
     story: list = [
-        Paragraph(company.get("shop_name") or "Penguix", h_shop),
-        Paragraph(report["title"], h_title),
-        Paragraph(f"{report.get('subtitle','')} &nbsp;&nbsp;|&nbsp;&nbsp; "
+        Paragraph(escape(company.get("shop_name") or "Penguix"), h_shop),
+        Paragraph(escape(report["title"]), h_title),
+        Paragraph(f"{escape(report.get('subtitle') or '')} &nbsp;&nbsp;|&nbsp;&nbsp; "
                   f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}", p_muted),
         Spacer(1, 4),
     ]
@@ -248,7 +250,7 @@ def to_pdf(report: dict[str, Any], company: dict[str, Any], output_path: str | P
             elif c.get("money"):
                 txt = format_money(int(val), symbol, mu)
             else:
-                txt = str(val)
+                txt = escape(str(val))
             line.append(Paragraph(txt, cell))
         table_data.append(line)
 

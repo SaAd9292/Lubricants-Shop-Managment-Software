@@ -16,18 +16,18 @@ from ..core.session import current_session
 from ..ui.widgets import DataTable, number_rows
 from ..controllers.sale_controller import SaleController
 from .sale_receipt_dialog import SaleReceiptDialog
+from .list_common import PagedListMixin
 
-PAGE_SIZE = 25
 COLUMNS = ["Invoice", "Date", "Cashier", "Items", "Total", "Status"]
 
 
-class SalesView(QWidget):
+class SalesView(PagedListMixin, QWidget):
+    row_noun = "sales"
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
         self.controller = SaleController(ctx)
-        self._page = 0
-        self._total = 0
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(200)
@@ -104,30 +104,10 @@ class SalesView(QWidget):
             void_btn.clicked.connect(self._void)
             footer.addWidget(void_btn)
         footer.addStretch(1)
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     # -- data ---------------------------------------------------------
-    def _on_date_toggle(self) -> None:
-        on = self.f_bydate.isChecked()
-        self.f_from.setEnabled(on)
-        self.f_to.setEnabled(on)
-        self._reset_and_reload()
-
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
-
     def _reload(self) -> None:
         date_from = date_to = None
         if self.f_bydate.isChecked():
@@ -138,8 +118,8 @@ class SalesView(QWidget):
             status=self.f_status.currentData(),
             date_from=date_from,
             date_to=date_to,
-            limit=PAGE_SIZE,
-            offset=self._page * PAGE_SIZE,
+            limit=self.page_size,
+            offset=self._page * self.page_size,
         )
         self._total = result["total"]
         self._populate(result["rows"])
@@ -147,7 +127,7 @@ class SalesView(QWidget):
 
     def _populate(self, rows: list[dict]) -> None:
         self.table.setRowCount(len(rows))
-        number_rows(self.table, self._page * PAGE_SIZE + 1)
+        number_rows(self.table, self._page * self.page_size + 1)
         for r, s in enumerate(rows):
             values = [
                 s["invoice_no"], (s.get("sale_date") or "")[:16],
@@ -164,29 +144,6 @@ class SalesView(QWidget):
                 if s["status"] == "void":
                     item.setForeground(Qt.gray)
                 self.table.setItem(r, c, item)
-
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(f"Page {self._page + 1} of {pages}   ({self._total} sales)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
-    def _selected_id(self):
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
 
     # -- actions ------------------------------------------------------
     def _view(self) -> None:

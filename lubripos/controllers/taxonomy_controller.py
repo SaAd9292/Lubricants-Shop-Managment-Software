@@ -2,17 +2,15 @@
 from __future__ import annotations
 
 from ..app_context import AppContext
-from ..core.exceptions import LubriPosError
-from ..core.logging_config import get_logger
-from ..core.session import current_session
 from ..services.taxonomy_service import TaxonomyService
+from .base_controller import BaseController
 
-log = get_logger(__name__)
 
+class TaxonomyController(BaseController):
+    _subject = "Taxonomy"
 
-class TaxonomyController:
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.tax = TaxonomyService(ctx.db, ctx.audit)
 
     def list(self, table: str, active_only: bool = False) -> list[dict]:
@@ -35,14 +33,3 @@ class TaxonomyController:
     def delete(self, table: str, item_id: int):
         return self._guarded(lambda uid: self.tax.delete(table, item_id, user_id=uid) or item_id,
                              "record.delete")
-
-    def _guarded(self, op, perm: str | None = None):
-        try:
-            user = (current_session.require_permission(perm) if perm
-                    else current_session.require_role("admin"))
-            return True, "ok", op(user.id)
-        except LubriPosError as exc:
-            return False, str(exc), None
-        except Exception as exc:  # pragma: no cover
-            log.exception("Taxonomy operation failed")
-            return False, f"Unexpected error: {exc}", None

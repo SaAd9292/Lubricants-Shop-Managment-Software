@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, where_sql
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -81,12 +81,8 @@ class TransferService:
                        date_to: str | None = None) -> dict[str, Any]:
         """Transfer history, newest first, with each side resolved to a name
         ('Cash' for the NULL side)."""
-        conds, params = [], []
-        if date_from:
-            conds.append("substr(t.transfer_date,1,10) >= ?"); params.append(date_from[:10])
-        if date_to:
-            conds.append("substr(t.transfer_date,1,10) <= ?"); params.append(date_to[:10])
-        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        conds, params = date_range("t.transfer_date", date_from, date_to)
+        where = where_sql(conds)
         rows = [dict(r) for r in self.db.query(
             "SELECT t.id, substr(t.transfer_date,1,16) AS date, t.amount_minor AS amount, "
             "COALESCE(af.name,'Cash') AS from_name, COALESCE(at.name,'Cash') AS to_name, "

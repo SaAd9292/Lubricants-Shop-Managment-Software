@@ -262,7 +262,7 @@ def _migration_9_customers(db: Database) -> None:
 
 def _migration_10_ui_prefs(db: Database) -> None:
     """v10: UI preferences on company_settings — language (en/ur) and touch_mode
-    (on-screen numeric keypad). Both default to the current behaviour."""
+    (on-screen numeric keypad, since removed; column unused). Both default to the current behaviour."""
     if not _column_exists(db, "company_settings", "language"):
         db.execute("ALTER TABLE company_settings ADD COLUMN language TEXT "
                    "NOT NULL DEFAULT 'en'")

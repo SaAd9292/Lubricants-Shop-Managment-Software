@@ -60,7 +60,7 @@ lubripos/
   services/           # business logic + ALL SQL. One service per domain.
   controllers/        # thin adapters: permission gate + (ok, msg, data) tuples
   views/              # PySide6 screens and dialogs (the only Qt-aware layer besides ui/)
-  ui/                 # reusable Qt widgets, theme tokens, toast, icons, keypad
+  ui/                 # reusable Qt widgets, theme tokens, toast, icons
   reports/            # report dict -> PDF/Excel; invoice + payment receipt PDFs
   models/             # (essentially empty — see §4)
 ```
@@ -372,7 +372,7 @@ upgrade if past-period accuracy is required — see §12.)
   screens, from anywhere.
 - **Theme:** `ui/theme.py` is token-driven light/dark; the choice persists in
   `company_settings.theme` and applies live.
-- **Widgets:** shared table (`DataTable`), flow layout, toast, numeric keypad
+- **Widgets:** shared table (`DataTable`), flow layout, toast
   (touch mode), and a `WheelGuard` that blocks accidental mouse-wheel edits on
   spin/date/combo boxes. Money columns use tabular figures.
 - **Dialog-style pages:** data-entry screens (Cash Recovery, Past-Date Sale) are

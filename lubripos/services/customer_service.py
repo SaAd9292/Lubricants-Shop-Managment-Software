@@ -9,10 +9,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from datetime import datetime
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, entry_timestamp, where_sql
 from ..core.exceptions import NotFoundError, ValidationError
 from ..core.logging_config import get_logger
 from ..database.connection import Database
@@ -20,18 +19,6 @@ from .audit_service import AuditService
 
 log = get_logger(__name__)
 
-
-def _norm_payment_date(value: str | None) -> str:
-    """Normalise a caller-supplied recovery date to 'YYYY-MM-DD HH:MM:SS'. A
-    date-only value keeps the current time; None means 'now'."""
-    now = datetime.now()
-    if not value:
-        return now.strftime("%Y-%m-%d %H:%M:%S")
-    v = value.strip()
-    ensure_not_future(v, label="payment date")
-    if len(v) == 10:
-        return f"{v} {now.strftime('%H:%M:%S')}"
-    return v
 
 _SORT_COLUMNS = {
     "name": "c.name COLLATE NOCASE",
@@ -42,6 +29,10 @@ _SORT_COLUMNS = {
 }
 _EDITABLE = {"name", "phone", "address", "notes", "opening_debt_minor",
              "opening_debt_date"}
+
+
+# customer_payments rows that are money actually received, not a return credit
+_RECOVERY_ONLY = "cp.return_id IS NULL"
 
 
 def _norm_phone(phone: str | None) -> str:
@@ -124,6 +115,7 @@ class CustomerService:
         #    list, so a plain INSERT would fail with "already exists" while the
         #    list shows nothing. Instead, bring them back (reactivate) so adding
         #    a previously-removed customer just works.
+        opening_date = (data.get("opening_debt_date") or "").strip() or None
         existing = self.db.query_one(
             "SELECT id, is_active FROM customers "
             "WHERE name = ? COLLATE NOCASE AND phone = ?", (name, phone))
@@ -135,8 +127,9 @@ class CustomerService:
                 "UPDATE customers SET is_active = 1, notes = COALESCE(?, notes), "
                 "address = COALESCE(?, address), "
                 "opening_debt_minor = CASE WHEN ? <> 0 THEN ? ELSE opening_debt_minor END, "
+                "opening_debt_date = CASE WHEN ? <> 0 THEN ? ELSE opening_debt_date END, "
                 "updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?",
-                (notes, address, opening, opening, existing["id"]))
+                (notes, address, opening, opening, opening, opening_date, existing["id"]))
             self.audit.record(action="UPDATE", user_id=user_id,
                               entity_type="customer", entity_id=existing["id"],
                               details={"reactivated": True})
@@ -144,7 +137,6 @@ class CustomerService:
                      existing["id"], name)
             return existing["id"]
         try:
-            opening_date = (data.get("opening_debt_date") or "").strip() or None
             cur = self.db.execute(
                 "INSERT INTO customers (name, phone, address, notes, opening_debt_minor, "
                 "opening_debt_date) VALUES (?, ?, ?, ?, ?, ?)",
@@ -159,9 +151,9 @@ class CustomerService:
         return new_id
 
     # -- reads --------------------------------------------------------
-    def list_customers(self, *, search: str = "", only_active: bool = True,
-                       sort_by: str = "name", sort_dir: str = "asc",
-                       limit: int = 25, offset: int = 0) -> dict[str, Any]:
+    @staticmethod
+    def _list_filter(search: str, only_active: bool) -> tuple[str, list[str]]:
+        """The WHERE behind the customer list AND its totals (must be the same)."""
         clauses, params = [], []
         if only_active:
             clauses.append("c.is_active = 1")
@@ -169,7 +161,12 @@ class CustomerService:
             like = f"%{search.strip()}%"
             clauses.append("(c.name LIKE ? OR c.phone LIKE ?)")
             params += [like, like]
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where_sql(clauses), params
+
+    def list_customers(self, *, search: str = "", only_active: bool = True,
+                       sort_by: str = "name", sort_dir: str = "asc",
+                       limit: int = 25, offset: int = 0) -> dict[str, Any]:
+        where, params = self._list_filter(search, only_active)
         sort_expr = _SORT_COLUMNS.get(sort_by, "c.name COLLATE NOCASE")
         direction = "DESC" if str(sort_dir).lower() == "desc" else "ASC"
 
@@ -191,14 +188,7 @@ class CustomerService:
         """Grand totals across the WHOLE filtered set (not one page): count,
         lifetime spend, money customers owe the shop (receivable) and money the
         shop owes customers (credit). Matches the printed report's summary."""
-        clauses, params = [], []
-        if only_active:
-            clauses.append("c.is_active = 1")
-        if search:
-            like = f"%{search.strip()}%"
-            clauses.append("(c.name LIKE ? OR c.phone LIKE ?)")
-            params += [like, like]
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where, params = self._list_filter(search, only_active)
         bal = _balance_owed_sql("c.opening_debt_minor", "c.id")
         spent = ("COALESCE((SELECT SUM(grand_total_minor) FROM sales "
                  "WHERE customer_id = c.id AND status='completed'),0)")
@@ -222,35 +212,8 @@ class CustomerService:
         like = f"%{(term or '').strip()}%"
         rows = self.db.query(
             "SELECT id, name, phone FROM customers WHERE is_active = 1 "
-            "AND (name LIKE ? OR phone LIKE ?) ORDER BY name COLLATE NOCASE LIMIT ?",
+            "AND (name LIKE ? OR phone LIKE ?) ORDER BY name COLLATE NOCASE, id LIMIT ?",
             (like, like, int(limit)))
-        return [dict(r) for r in rows]
-
-    def last_products(self, customer_id: int, limit: int = 3) -> list[str]:
-        """Most recent distinct product names this customer bought (for a POS
-        hint). Empty list if none."""
-        rows = self.db.query(
-            "SELECT si.product_name AS product, MAX(s.sale_date) AS last_date "
-            "FROM sale_items si JOIN sales s ON s.id = si.sale_id "
-            "WHERE s.customer_id = ? AND s.status = 'completed' "
-            "GROUP BY si.product_name ORDER BY last_date DESC LIMIT ?",
-            (customer_id, int(limit)))
-        return [r["product"] for r in rows]
-
-    def purchased_products(self, customer_id: int) -> list[dict]:
-        """Distinct products this customer has bought that are STILL active,
-        with the current sale price and stock (for the POS reorder dialog).
-        Keys match what the POS add-to-cart expects (id, name, sale_price_minor,
-        stock_qty)."""
-        rows = self.db.query(
-            """SELECT p.id AS id, p.name AS name,
-                  p.sale_price_minor AS sale_price_minor, p.stock_qty AS stock_qty,
-                  SUM(si.qty) AS total_qty, MAX(s.sale_date) AS last_date
-               FROM sale_items si
-               JOIN sales s ON s.id = si.sale_id
-               JOIN products p ON p.id = si.product_id
-               WHERE s.customer_id = ? AND s.status = 'completed' AND p.is_active = 1
-               GROUP BY p.id ORDER BY last_date DESC""", (customer_id,))
         return [dict(r) for r in rows]
 
     def history(self, customer_id: int) -> dict[str, Any]:
@@ -314,7 +277,7 @@ class CustomerService:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (customer_id, amount_minor, (method or "").strip() or None,
              account_id, (account_name or "").strip() or None,
-             (notes or "").strip() or None, user_id, _norm_payment_date(payment_date)))
+             (notes or "").strip() or None, user_id, entry_timestamp(payment_date, label="payment date")))
         pay_id = cur.lastrowid
         self.audit.record(action="CREATE", user_id=user_id,
                           entity_type="customer_payment", entity_id=pay_id,
@@ -341,7 +304,7 @@ class CustomerService:
             "COALESCE(?, strftime('%Y-%m-%d %H:%M:%S','now')), ?)",
             (customer_id, amount_minor, (method or "").strip() or None,
              account_id, (account_name or "").strip() or None,
-             (notes or "").strip() or None, _norm_payment_date(payout_date)
+             (notes or "").strip() or None, entry_timestamp(payout_date, label="payment date")
              if payout_date else None, user_id))
         pid = cur.lastrowid
         self.audit.record(action="PAYOUT", user_id=user_id,
@@ -446,13 +409,12 @@ class CustomerService:
                         offset: int = 0) -> dict[str, Any]:
         """All recoveries (customer repayments), newest first, optionally within
         an inclusive date range. Each row: id, date, customer, amount, method,
-        account, note."""
-        conds, params = [], []
-        if date_from:
-            conds.append("substr(cp.payment_date,1,10) >= ?"); params.append(date_from[:10])
-        if date_to:
-            conds.append("substr(cp.payment_date,1,10) <= ?"); params.append(date_to[:10])
-        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        account, note. Refunds credited to an account are not recoveries (no money
+        came in), so they are left out, as in the Day-Close. 'total' / 'sum_minor'
+        cover the whole range, not just the rows returned."""
+        conds, params = date_range("cp.payment_date", date_from, date_to)
+        conds.insert(0, _RECOVERY_ONLY)
+        where = where_sql(conds)
         rows = [dict(r) for r in self.db.query(
             "SELECT cp.id, substr(cp.payment_date,1,16) AS date, "
             "COALESCE(c.name,'(removed)') AS customer, cp.amount_minor AS amount, "
@@ -461,15 +423,26 @@ class CustomerService:
             "FROM customer_payments cp LEFT JOIN customers c ON c.id = cp.customer_id "
             f"{where} ORDER BY cp.payment_date DESC, cp.id DESC LIMIT ? OFFSET ?",
             tuple(params) + (limit, offset))]
-        total = self.db.query_one(
-            f"SELECT COUNT(*) AS n FROM customer_payments cp {where}", tuple(params))["n"]
-        paid = sum(r["amount"] for r in rows)
-        return {"rows": rows, "total": total, "sum_minor": paid}
+        t = self.db.query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(cp.amount_minor),0) AS v "
+            f"FROM customer_payments cp {where}", tuple(params))
+        return {"rows": rows, "total": t["n"], "sum_minor": t["v"]}
 
     def recoveries_min_date(self) -> str | None:
         row = self.db.query_one(
-            "SELECT substr(MIN(payment_date),1,10) AS d FROM customer_payments")
+            "SELECT substr(MIN(cp.payment_date),1,10) AS d FROM customer_payments cp "
+            f"WHERE {_RECOVERY_ONLY}")
         return row["d"] if row and row["d"] else None
+
+    @staticmethod
+    def _refuse_return_credit(row) -> None:
+        """A credit created by a return belongs to that return. Changing or
+        deleting it here would leave the return saying 'credited' while the
+        customer's balance says otherwise."""
+        if row["return_id"] is not None:
+            raise ValidationError(
+                "This is a credit from a return. Edit or reverse the return itself "
+                "(Returns > history) so the stock and the balance stay in step.")
 
     def update_payment(self, payment_id: int, *, customer_id: int | None = None,
                        amount_minor: int | None = None, method: str | None = None,
@@ -484,6 +457,7 @@ class CustomerService:
             "SELECT * FROM customer_payments WHERE id = ?", (payment_id,))
         if not row:
             raise NotFoundError(f"Payment {payment_id} not found")
+        self._refuse_return_credit(row)
         old_customer = row["customer_id"]
         new_customer = old_customer if customer_id is None else int(customer_id)
         self.get(new_customer)   # validate the (possibly new) customer exists
@@ -500,7 +474,7 @@ class CustomerService:
             new_acct_name = (account_name or "").strip() or None
         new_notes = row["notes"] if notes is None else ((notes or "").strip() or None)
         new_date = row["payment_date"] if payment_date is None \
-            else _norm_payment_date(payment_date)
+            else entry_timestamp(payment_date, label="payment date")
         self.db.execute(
             "UPDATE customer_payments SET customer_id=?, amount_minor=?, method=?, "
             "account_id=?, account_name=?, notes=?, payment_date=? WHERE id=?",
@@ -519,10 +493,11 @@ class CustomerService:
         Cash-in-Hand both self-correct because they are derived from this ledger.
         Audited."""
         row = self.db.query_one(
-            "SELECT customer_id, amount_minor FROM customer_payments WHERE id = ?",
-            (payment_id,))
+            "SELECT customer_id, amount_minor, return_id FROM customer_payments "
+            "WHERE id = ?", (payment_id,))
         if not row:
             raise NotFoundError(f"Payment {payment_id} not found")
+        self._refuse_return_credit(row)
         self.db.execute("DELETE FROM customer_payments WHERE id = ?", (payment_id,))
         self.audit.record(action="REVERSE_PAYMENT", user_id=user_id,
                           entity_type="customer_payment", entity_id=payment_id,
@@ -539,12 +514,8 @@ class CustomerService:
         """All payouts (money paid BACK to customers), newest first, optionally
         within an inclusive date range. Each row: id, date, customer, amount,
         method, account, note."""
-        conds, params = [], []
-        if date_from:
-            conds.append("substr(po.payout_date,1,10) >= ?"); params.append(date_from[:10])
-        if date_to:
-            conds.append("substr(po.payout_date,1,10) <= ?"); params.append(date_to[:10])
-        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        conds, params = date_range("po.payout_date", date_from, date_to)
+        where = where_sql(conds)
         rows = [dict(r) for r in self.db.query(
             "SELECT po.id, substr(po.payout_date,1,16) AS date, "
             "COALESCE(c.name,'(removed)') AS customer, po.amount_minor AS amount, "
@@ -553,10 +524,10 @@ class CustomerService:
             "FROM customer_payouts po LEFT JOIN customers c ON c.id = po.customer_id "
             f"{where} ORDER BY po.payout_date DESC, po.id DESC LIMIT ? OFFSET ?",
             tuple(params) + (limit, offset))]
-        total = self.db.query_one(
-            f"SELECT COUNT(*) AS n FROM customer_payouts po {where}", tuple(params))["n"]
-        paid = sum(r["amount"] for r in rows)
-        return {"rows": rows, "total": total, "sum_minor": paid}
+        t = self.db.query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(po.amount_minor),0) AS v "
+            f"FROM customer_payouts po {where}", tuple(params))
+        return {"rows": rows, "total": t["n"], "sum_minor": t["v"]}
 
     def reverse_payout(self, payout_id: int, *, user_id: int | None = None) -> dict[str, Any]:
         """Undo a payout: delete the row. The customer's balance and Cash-in-Hand

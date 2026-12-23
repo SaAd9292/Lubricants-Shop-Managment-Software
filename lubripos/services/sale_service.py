@@ -19,31 +19,25 @@ Money is in integer minor units throughout. Tax rate is basis points.
 """
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
-from ..core.dates import ensure_not_future
+from ..core.dates import date_range, ensure_not_future, entry_timestamp, where_sql
 from ..core.exceptions import InsufficientStockError, NotFoundError, ValidationError
 from ..core.logging_config import get_logger
-from ..core.money import apply_tax
+from ..core.money import apply_tax, div_half_up
 from ..database.connection import Database
 from .audit_service import AuditService
 
 log = get_logger(__name__)
 
 
-def _norm_return_date(value: str | None) -> str:
-    """Normalise a caller-supplied return date to a full 'YYYY-MM-DD HH:MM:SS'
-    timestamp. A date-only value keeps the current wall-clock time so same-day
-    ordering stays natural; None means 'now'."""
-    now = datetime.now()
-    if not value:
-        return now.strftime("%Y-%m-%d %H:%M:%S")
-    v = value.strip()
-    ensure_not_future(v, label="return date")
-    if len(v) == 10:   # date only -> attach the current time
-        return f"{v} {now.strftime('%H:%M:%S')}"
-    return v
+# The customer a return belongs to: the sale's customer, else (no-receipt return
+# credited to an account) the customer whose ledger got the credit. Expects the
+# aliases r = sale_returns and s = sales.
+_RETURN_CUSTOMER_SQL = (
+    "COALESCE((SELECT c.name FROM customers c WHERE c.id = s.customer_id), "
+    "(SELECT c2.name FROM customers c2 JOIN customer_payments cp "
+    "ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name ")
 
 
 class SaleService:
@@ -202,7 +196,9 @@ class SaleService:
             "tax_rate_bps": tax_rate_bps, "tax_minor": tax_minor,
             "grand_total_minor": grand_total, "amount_paid_minor": amount_paid_minor,
             "change_minor": change_minor,
-            "short_lines": [ln["product_name"] for ln in lines if ln.get("short")],
+            # one name per product, even when it sits on the bill at two prices
+            "short_lines": list(dict.fromkeys(
+                ln["product_name"] for ln in lines if ln.get("short"))),
         }
 
     # -- void ---------------------------------------------------------
@@ -213,6 +209,14 @@ class SaleService:
                 raise NotFoundError(f"Sale {sale_id} not found")
             if sale["status"] == "void":
                 raise ValidationError("Sale is already void.")
+            # A return already restocked its goods and refunded its money. Voiding
+            # on top would restock them again and leave the refund behind, so the
+            # return has to be reversed first (same rule as editing quantities).
+            if conn.execute("SELECT 1 FROM sale_returns WHERE sale_id = ? LIMIT 1",
+                            (sale_id,)).fetchone():
+                raise ValidationError(
+                    f"{sale['invoice_no']} has a return recorded against it. "
+                    "Reverse that return first (Returns > history), then void the sale.")
             items = conn.execute(
                 "SELECT product_id, qty FROM sale_items WHERE sale_id = ?", (sale_id,)
             ).fetchall()
@@ -258,12 +262,14 @@ class SaleService:
             bill_disc = int(sale["discount_minor"] or 0)
             net = max(0, subtotal - bill_disc)
             picked = []
-            refund = 0
-            for ln in lines:
-                item = by_id.get(ln.get("sale_item_id"))
+            wanted: dict[Any, int] = {}   # one entry per sale line, so repeats can't
+            for ln in lines:              # slip past the "still returnable" cap
                 qty = int(ln.get("qty", 0))
-                if qty <= 0:
-                    continue
+                if qty > 0:
+                    sid = ln.get("sale_item_id")
+                    wanted[sid] = wanted.get(sid, 0) + qty
+            for sid, qty in wanted.items():
+                item = by_id.get(sid)
                 if item is None:
                     raise ValidationError("A return line does not belong to this sale.")
                 remaining = item["qty"] - item["returned_qty"]
@@ -272,55 +278,23 @@ class SaleService:
                         f"Cannot return {qty} of '{item['product_name']}': "
                         f"only {remaining} still returnable.")
                 if subtotal > 0:
-                    numer = int(item["line_total_minor"]) * net * qty
-                    denom = subtotal * int(item["qty"])
-                    line_refund = (numer + denom // 2) // denom   # half-up
+                    line_refund = div_half_up(
+                        int(item["line_total_minor"]) * net * qty,
+                        subtotal * int(item["qty"]))
                 else:
                     line_refund = 0
-                picked.append((item, qty, line_refund))
-                refund += line_refund
+                picked.append({
+                    "sale_item_id": item["id"], "product_id": item["product_id"],
+                    "name": item["product_name"], "qty": qty, "refund": line_refund,
+                    "cost": item["unit_cost_minor"]})
             if not picked:
                 raise ValidationError("Select at least one quantity to return.")
 
-            # Refund method: 'Ledger' when credited to the customer's account (no
-            # cash leaves the drawer); otherwise the chosen method (Cash / Bank /
-            # EasyPaisa / JazzCash). None == Cash (the cash drawer coalesces it).
-            ret_method = "Ledger" if credit_customer_id else (method or None)
-            rdate = _norm_return_date(return_date)
-            cur = conn.execute(
-                "INSERT INTO sale_returns (sale_id, refund_minor, method, notes, "
-                "created_by, return_date) VALUES (?,?,?,?,?,?)",
-                (sale_id, refund, ret_method, (notes or None), user_id, rdate))
-            return_id = cur.lastrowid
-            if credit_customer_id and refund > 0:
-                # Credit the refund to the customer's ledger: a positive payment
-                # reduces what they owe (or tips them into credit if it exceeds
-                # their balance). Non-cash method, so it never touches the till.
-                conn.execute(
-                    "INSERT INTO customer_payments (customer_id, sale_id, amount_minor, "
-                    "method, notes, payment_date, created_by, return_id) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    (credit_customer_id, sale_id, refund, "Return credit",
-                     f"Return credit for {sale['invoice_no']}", rdate, user_id,
-                     return_id))
-            for item, qty, line_refund in picked:
-                # unit_price_minor here is the per-unit NET refund (average), kept
-                # for display; line_total_minor carries the exact refund and is the
-                # figure cash-in-hand and the profit report consume.
-                unit_refund = (line_refund + qty // 2) // qty if qty else 0
-                conn.execute(
-                    "INSERT INTO sale_return_items (return_id, sale_item_id, product_id, "
-                    "product_name, qty, unit_price_minor, unit_cost_minor, line_total_minor) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    (return_id, item["id"], item["product_id"], item["product_name"], qty,
-                     unit_refund, item["unit_cost_minor"], line_refund))
-                conn.execute(
-                    "UPDATE sale_items SET returned_qty = returned_qty + ? WHERE id = ?",
-                    (qty, item["id"]))
-                if item["product_id"] is not None:
-                    conn.execute(
-                        "UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?",
-                        (qty, item["product_id"]))
+            return_id, refund = self._save_return(
+                conn, picked, sale_id=sale_id, method=method, notes=notes,
+                return_date=return_date, user_id=user_id,
+                credit_customer_id=credit_customer_id,
+                credit_note=f"Return credit for {sale['invoice_no']}")
 
         self.audit.record(action="RETURN", user_id=user_id, entity_type="sale",
                           entity_id=sale_id,
@@ -342,7 +316,7 @@ class SaleService:
         if not items:
             raise ValidationError("Add at least one product to return.")
         with self.db.transaction() as conn:
-            picked, refund = [], 0
+            picked = []
             for it in items:
                 pid = it.get("product_id")
                 qty = int(it.get("qty", 0))
@@ -356,43 +330,74 @@ class SaleService:
                     (pid,)).fetchone()
                 if prow is None:
                     raise NotFoundError(f"Product {pid} not found")
-                picked.append((pid, prow["name"], qty, line_refund,
-                               prow["purchase_price_minor"]))
-                refund += line_refund
+                picked.append({
+                    "sale_item_id": None, "product_id": pid, "name": prow["name"],
+                    "qty": qty, "refund": line_refund,
+                    "cost": prow["purchase_price_minor"]})
             if not picked:
                 raise ValidationError("Add at least one product to return.")
 
-            rdate = _norm_return_date(return_date)
-            # Credited to a customer's ledger -> method 'Ledger' (no cash out).
-            eff_method = "Ledger" if credit_customer_id else (method or None)
-            cur = conn.execute(
-                "INSERT INTO sale_returns (sale_id, refund_minor, method, notes, "
-                "created_by, return_date) VALUES (NULL, ?, ?, ?, ?, ?)",
-                (refund, eff_method, (notes or None), user_id, rdate))
-            return_id = cur.lastrowid
-            if credit_customer_id and refund > 0:
-                conn.execute(
-                    "INSERT INTO customer_payments (customer_id, amount_minor, method, "
-                    "notes, payment_date, created_by, return_id) VALUES (?,?,?,?,?,?,?)",
-                    (credit_customer_id, refund, "Return credit",
-                     "Return credit (no receipt)", rdate, user_id, return_id))
-            for pid, name, qty, line_refund, cost in picked:
-                unit_refund = (line_refund + qty // 2) // qty if qty else 0  # half-up
-                conn.execute(
-                    "INSERT INTO sale_return_items (return_id, sale_item_id, "
-                    "product_id, product_name, qty, unit_price_minor, "
-                    "unit_cost_minor, line_total_minor) VALUES (?,NULL,?,?,?,?,?,?)",
-                    (return_id, pid, name, qty, unit_refund, cost, line_refund))
-                conn.execute(
-                    "UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?",
-                    (qty, pid))
+            return_id, refund = self._save_return(
+                conn, picked, sale_id=None, method=method, notes=notes,
+                return_date=return_date, user_id=user_id,
+                credit_customer_id=credit_customer_id,
+                credit_note="Return credit (no receipt)")
 
         self.audit.record(action="RETURN_NO_RECEIPT", user_id=user_id,
                           entity_type="sale_return", entity_id=return_id,
-                          details={"refund_minor": refund, "method": method or "Cash",
+                          details={"refund_minor": refund,
+                                   "method": "Ledger" if credit_customer_id else (method or "Cash"),
                                    "lines": len(picked)})
         log.warning("No-receipt return recorded id=%s refund_minor=%s", return_id, refund)
         return {"return_id": return_id, "refund_minor": refund}
+
+    @staticmethod
+    def _save_return(conn, picked: list[dict[str, Any]], *, sale_id: int | None,
+                     method: str | None, notes: str, return_date: str | None,
+                     user_id: int | None, credit_customer_id: int | None,
+                     credit_note: str) -> tuple[int, int]:
+        """Write one return (with or without a receipt) inside the caller's
+        transaction: header, optional customer credit, lines, and restock.
+        picked: [{sale_item_id, product_id, name, qty, refund, cost}].
+        Returns (return_id, refund_minor); the header refund is always the exact
+        sum of its lines, which cash-in-hand and the profit report rely on."""
+        refund = sum(p["refund"] for p in picked)
+        rdate = entry_timestamp(return_date, label="return date")
+        # 'Ledger' when credited to the customer's account (no cash leaves the
+        # drawer); otherwise the chosen method. None == Cash.
+        ret_method = "Ledger" if credit_customer_id else (method or None)
+        return_id = conn.execute(
+            "INSERT INTO sale_returns (sale_id, refund_minor, method, notes, "
+            "created_by, return_date) VALUES (?,?,?,?,?,?)",
+            (sale_id, refund, ret_method, (notes or None), user_id, rdate)).lastrowid
+        if credit_customer_id and refund > 0:
+            # Credit the refund to the customer's ledger: a positive payment
+            # reduces what they owe (or tips them into credit if it exceeds
+            # their balance). Non-cash method, so it never touches the till.
+            conn.execute(
+                "INSERT INTO customer_payments (customer_id, sale_id, amount_minor, "
+                "method, notes, payment_date, created_by, return_id) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (credit_customer_id, sale_id, refund, "Return credit", credit_note,
+                 rdate, user_id, return_id))
+        for p in picked:
+            # unit_price_minor here is the per-unit NET refund (average), kept for
+            # display; line_total_minor carries the exact refund.
+            conn.execute(
+                "INSERT INTO sale_return_items (return_id, sale_item_id, product_id, "
+                "product_name, qty, unit_price_minor, unit_cost_minor, line_total_minor) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (return_id, p["sale_item_id"], p["product_id"], p["name"], p["qty"],
+                 div_half_up(p["refund"], p["qty"]), p["cost"], p["refund"]))
+            if p["sale_item_id"] is not None:
+                conn.execute(
+                    "UPDATE sale_items SET returned_qty = returned_qty + ? WHERE id = ?",
+                    (p["qty"], p["sale_item_id"]))
+            if p["product_id"] is not None:
+                conn.execute(
+                    "UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?",
+                    (p["qty"], p["product_id"]))
+        return return_id, refund
 
     def list_returns(self, *, date_from: str | None = None,
                      date_to: str | None = None, limit: int = 500,
@@ -400,18 +405,14 @@ class SaleService:
         """Return history, newest first, optionally within an inclusive date
         range (by date part). Each row carries the invoice (or '(no receipt)'),
         refund, method, a short item summary, and who recorded it."""
-        conds, params = [], []
-        if date_from:
-            conds.append("substr(r.return_date,1,10) >= ?"); params.append(date_from[:10])
-        if date_to:
-            conds.append("substr(r.return_date,1,10) <= ?"); params.append(date_to[:10])
-        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        conds, params = date_range("r.return_date", date_from, date_to)
+        where = where_sql(conds)
         rows = [dict(x) for x in self.db.query(
             "SELECT r.id, substr(r.return_date,1,16) AS date, "
             "s.invoice_no AS invoice, r.refund_minor AS refund, "
             "COALESCE(r.method,'Cash') AS method, "
             "COALESCE(u.full_name, u.username, '-') AS by_name, "
-            "COALESCE((SELECT c.name FROM customers c WHERE c.id = s.customer_id), (SELECT c2.name FROM customers c2 JOIN customer_payments cp ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name, "
+            + _RETURN_CUSTOMER_SQL + ","
             "(SELECT COUNT(*) FROM sale_return_items ri WHERE ri.return_id = r.id) AS lines, "
             "(SELECT COALESCE(SUM(ri.qty),0) FROM sale_return_items ri "
             " WHERE ri.return_id = r.id) AS units "
@@ -431,7 +432,7 @@ class SaleService:
             "substr(r.return_date,1,16) AS date, s.invoice_no AS invoice, "
             "r.refund_minor AS refund, COALESCE(r.method,'Cash') AS method, "
             "COALESCE(r.notes,'') AS notes, "
-            "COALESCE((SELECT c.name FROM customers c WHERE c.id = s.customer_id), (SELECT c2.name FROM customers c2 JOIN customer_payments cp ON cp.customer_id = c2.id WHERE cp.return_id = r.id LIMIT 1)) AS customer_name "
+            + _RETURN_CUSTOMER_SQL +
             "FROM sale_returns r LEFT JOIN sales s ON s.id = r.sale_id WHERE r.id = ?",
             (return_id,))
         if not head:
@@ -454,7 +455,7 @@ class SaleService:
         if row is None:
             raise NotFoundError(f"Return {return_id} not found")
         new_date = row["return_date"] if return_date is None \
-            else _norm_return_date(return_date)
+            else entry_timestamp(return_date, label="return date")
         new_method = row["method"] if method is None else ((method or "").strip() or None)
         # Switching a refund between a cash-type method and 'Ledger' (credited to a
         # customer's account) requires creating/removing the customer-credit ledger
@@ -466,9 +467,15 @@ class SaleService:
                 "here \u2014 reverse this return and record it again with the right "
                 "method, so the customer's balance stays correct.")
         new_notes = row["notes"] if notes is None else ((notes or "").strip() or None)
-        self.db.execute(
-            "UPDATE sale_returns SET return_date=?, method=?, notes=? WHERE id=?",
-            (new_date, new_method, new_notes, return_id))
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE sale_returns SET return_date=?, method=?, notes=? WHERE id=?",
+                (new_date, new_method, new_notes, return_id))
+            # a refund credited to an account is dated by its return: keep the
+            # customer's ledger line on the same day
+            conn.execute(
+                "UPDATE customer_payments SET payment_date=? WHERE return_id=?",
+                (new_date, return_id))
         self.audit.record(action="EDIT_RETURN", user_id=user_id,
                           entity_type="sale_return", entity_id=return_id,
                           details={"return_date": new_date, "method": new_method})
@@ -522,7 +529,7 @@ class SaleService:
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
-        clauses, params = [], []
+        clauses, params = date_range("s.sale_date", date_from, date_to)
         if search:
             # match the invoice number, the note/description (holds the shop's
             # paper bill number), or the customer name
@@ -530,19 +537,13 @@ class SaleService:
             clauses.append("(s.invoice_no LIKE ? OR s.notes LIKE ? "
                            "OR s.customer_name LIKE ?)")
             params += [like, like, like]
-        if date_from:
-            clauses.append("s.sale_date >= ?")
-            params.append(date_from)
-        if date_to:
-            clauses.append("s.sale_date <= ?")
-            params.append(date_to + " 23:59:59")
         if cashier_id:
             clauses.append("s.cashier_id = ?")
             params.append(cashier_id)
         if status:
             clauses.append("s.status = ?")
             params.append(status)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = where_sql(clauses)
 
         total = self.db.query_one(
             f"SELECT COUNT(*) AS n FROM sales s {where}", tuple(params)
@@ -576,11 +577,9 @@ class SaleService:
     # -- helpers ------------------------------------------------------
     def _resolve_lines(self, conn, items: list[dict[str, Any]], *,
                        allow_negative: bool = False) -> list[dict[str, Any]]:
-        # merge duplicate product lines (same product scanned twice)
-        merged: dict[int, int] = {}
-        overrides: dict[int, int] = {}
-        discounts: dict[int, int] = {}
-        order: list[int] = []
+        products: dict[int, Any] = {}
+        needed: dict[int, int] = {}                    # total pieces per product
+        merged: dict[tuple[int, int], dict[str, int]] = {}
         for it in items:
             pid = it.get("product_id")
             qty = int(it.get("qty", 0))
@@ -588,27 +587,33 @@ class SaleService:
                 raise ValidationError("Each line must reference a product.")
             if qty <= 0:
                 raise ValidationError("Quantity must be greater than zero.")
-            if pid not in merged:
-                merged[pid] = 0
-                order.append(pid)
-            merged[pid] += qty
-            if it.get("unit_price_minor") is not None:
-                overrides[pid] = int(it["unit_price_minor"])
-            discounts[pid] = discounts.get(pid, 0) + int(it.get("discount_minor") or 0)
+            if pid not in products:
+                row = conn.execute(
+                    "SELECT id, name, barcode, sale_price_minor, purchase_price_minor, "
+                    "stock_qty, is_active FROM products WHERE id = ?", (pid,)
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Product {pid} not found")
+                if not row["is_active"]:
+                    raise ValidationError(
+                        f"'{row['name']}' is inactive and cannot be sold.")
+                products[pid] = row
+            price = it.get("unit_price_minor")
+            price = products[pid]["sale_price_minor"] if price is None else int(price)
+            if price < 0:
+                raise ValidationError("Unit price cannot be negative.")
+            # Merge repeats of a product ONLY at the same price. A carton and loose
+            # pieces of one product carry different piece prices and must stay two
+            # lines, or the bill is saved at one line's price for both.
+            m = merged.setdefault((pid, price), {"qty": 0, "discount": 0})
+            m["qty"] += qty
+            m["discount"] += int(it.get("discount_minor") or 0)
+            needed[pid] = needed.get(pid, 0) + qty
 
-        lines = []
-        for pid in order:
-            row = conn.execute(
-                "SELECT id, name, barcode, sale_price_minor, purchase_price_minor, "
-                "stock_qty, is_active FROM products WHERE id = ?", (pid,)
-            ).fetchone()
-            if row is None:
-                raise NotFoundError(f"Product {pid} not found")
-            if not row["is_active"]:
-                raise ValidationError(f"'{row['name']}' is inactive and cannot be sold.")
-            qty = merged[pid]
-            short = qty > row["stock_qty"]
-            if short and not allow_negative:
+        # Stock is checked on the product's TOTAL across all its lines.
+        for pid, qty in needed.items():
+            row = products[pid]
+            if qty > row["stock_qty"] and not allow_negative:
                 # Live sales must never oversell. Back-dated history entry passes
                 # allow_negative=True: the bill is recorded, stock is still
                 # decremented (going negative if a purchase hasn't been keyed
@@ -616,21 +621,22 @@ class SaleService:
                 raise InsufficientStockError(
                     f"Not enough stock for '{row['name']}': have {row['stock_qty']}, need {qty}."
                 )
-            unit_price = overrides.get(pid, row["sale_price_minor"])
-            if unit_price < 0:
-                raise ValidationError("Unit price cannot be negative.")
-            gross = qty * unit_price
-            line_discount = max(0, int(discounts.get(pid, 0)))
+
+        lines = []
+        for (pid, price), m in merged.items():
+            row = products[pid]
+            gross = m["qty"] * price
+            line_discount = max(0, m["discount"])
             if line_discount > gross:
                 raise ValidationError(
                     f"Discount on '{row['name']}' exceeds its line total.")
             lines.append({
                 "product_id": pid, "product_name": row["name"], "barcode": row["barcode"],
-                "qty": qty, "unit_price_minor": unit_price,
+                "qty": m["qty"], "unit_price_minor": price,
                 "unit_cost_minor": row["purchase_price_minor"],
                 "discount_minor": line_discount,
                 "line_total_minor": gross - line_discount,
-                "short": short,
+                "short": needed[pid] > row["stock_qty"],
             })
         return lines
 

@@ -55,6 +55,17 @@ LEFT JOIN categories c ON c.id = p.category_id
 """
 
 
+def record_price_change(conn, product_id: int, purchase_minor: int,
+                        sale_minor: int, *, user_id: int | None = None) -> None:
+    """Append to the price history that rebuilds the price list 'as of' a date.
+    Must be called for EVERY change to a product's cost or sale price, whatever
+    caused it. `conn` is the Database or an open transaction's connection."""
+    conn.execute(
+        "INSERT INTO product_price_history (product_id, purchase_price_minor, "
+        "sale_price_minor, changed_by) VALUES (?,?,?,?)",
+        (product_id, purchase_minor, sale_minor, user_id))
+
+
 class ProductService:
     def __init__(self, db: Database, audit: AuditService | None = None) -> None:
         self.db = db
@@ -163,11 +174,8 @@ class ProductService:
                     "FROM products WHERE brand_id = ? AND id != ?) WHERE id = ?",
                     (brand, new_id, new_id))
         # baseline price-history entry so 'price list as of' works from day one
-        self.db.execute(
-            "INSERT INTO product_price_history (product_id, purchase_price_minor, "
-            "sale_price_minor, changed_by) VALUES (?,?,?,?)",
-            (new_id, clean.get("purchase_price_minor", 0),
-             clean.get("sale_price_minor", 0), user_id))
+        record_price_change(self.db, new_id, clean.get("purchase_price_minor", 0),
+                            clean.get("sale_price_minor", 0), user_id=user_id)
         self.audit.record(action="CREATE", user_id=user_id, entity_type="product",
                           entity_id=new_id, details={"name": clean.get("name")})
         log.info("Created product id=%s name=%r", new_id, clean.get("name"))
@@ -193,12 +201,11 @@ class ProductService:
             raise self._barcode_error(exc, changed.get("barcode"))
         # a changed price -> a new price-history row (reconstruct price list by date)
         if "purchase_price_minor" in changed or "sale_price_minor" in changed:
-            self.db.execute(
-                "INSERT INTO product_price_history (product_id, "
-                "purchase_price_minor, sale_price_minor, changed_by) VALUES (?,?,?,?)",
-                (product_id,
-                 changed.get("purchase_price_minor", current["purchase_price_minor"]),
-                 changed.get("sale_price_minor", current["sale_price_minor"]), user_id))
+            record_price_change(
+                self.db, product_id,
+                changed.get("purchase_price_minor", current["purchase_price_minor"]),
+                changed.get("sale_price_minor", current["sale_price_minor"]),
+                user_id=user_id)
         details: dict[str, Any] = {"fields": list(changed)}
         if "stock_qty" in changed:   # lets the Product History ledger show it
             details["stock_from"] = current["stock_qty"]
@@ -229,8 +236,9 @@ class ProductService:
         refs = self.db.query_one(
             "SELECT (SELECT COUNT(*) FROM sale_items WHERE product_id = ?) "
             "     + (SELECT COUNT(*) FROM purchase_items WHERE product_id = ?) "
-            "     + (SELECT COUNT(*) FROM sale_return_items WHERE product_id = ?) AS n",
-            (product_id, product_id, product_id))["n"]
+            "     + (SELECT COUNT(*) FROM sale_return_items WHERE product_id = ?) "
+            "     + (SELECT COUNT(*) FROM purchase_return_items WHERE product_id = ?) AS n",
+            (product_id,) * 4)["n"]
         if refs:
             raise ValidationError(
                 "This product has purchase or sales history, so it can't be "

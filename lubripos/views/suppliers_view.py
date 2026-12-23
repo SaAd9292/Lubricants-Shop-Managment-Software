@@ -1,40 +1,34 @@
 """Suppliers page: searchable, sortable, paginated table with soft delete."""
 from __future__ import annotations
 
-import os
-import tempfile
-from datetime import datetime
-from pathlib import Path
-
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
-from ..reports.report_exporter import to_pdf, to_xlsx
 from ..ui.widgets import DataTable
 from ..controllers.supplier_controller import SupplierController
 from ..controllers.payable_controller import PayableController
 from .supplier_edit_dialog import SupplierEditDialog
 from .payables_view import LedgerDialog
+from .list_common import PagedListMixin, export_report
 
-PAGE_SIZE = 25
 # (label, sort key)
 COLUMNS = [("Name", "name"), ("Phone", "phone"), ("Address", None),
            ("Notes", None), ("Balance", None), ("Status", None)]
 
 
-class SuppliersView(QWidget):
+class SuppliersView(PagedListMixin, QWidget):
+    row_noun = "suppliers"
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
         self.controller = SupplierController(ctx)
         self.pay_ctl = PayableController(ctx)
-        self._page = 0
-        self._total = 0
         self._sort_by = "name"
         self._sort_dir = "asc"
         self._debounce = QTimer(self)
@@ -91,7 +85,8 @@ class SuppliersView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.horizontalHeader().sectionClicked.connect(self._on_sort)
+        self.table.horizontalHeader().sectionClicked.connect(
+            lambda col: self._toggle_sort(COLUMNS[col][1]))
         # double-click opens the ledger; the Edit button opens the edit dialog
         self.table.doubleClicked.connect(lambda: self._open_ledger())
         root.addWidget(self.table, 1)
@@ -116,32 +111,18 @@ class SuppliersView(QWidget):
         footer.addWidget(self.del_btn)
         footer.addWidget(self.purge_btn)
         footer.addStretch(1)
-        self.prev_btn = QPushButton("‹ Prev")
-        self.prev_btn.setObjectName("Secondary")
-        self.prev_btn.clicked.connect(self._prev)
-        self.page_label = QLabel("")
-        self.page_label.setObjectName("Muted")
-        self.next_btn = QPushButton("Next ›")
-        self.next_btn.setObjectName("Secondary")
-        self.next_btn.clicked.connect(self._next)
-        footer.addWidget(self.prev_btn)
-        footer.addWidget(self.page_label)
-        footer.addWidget(self.next_btn)
+        self._add_pager(footer)
         root.addLayout(footer)
 
     # -- data ---------------------------------------------------------
-    def _reset_and_reload(self) -> None:
-        self._page = 0
-        self._reload()
-
     def _reload(self) -> None:
         result = self.controller.list(
             search=self.search.text(),
             only_active=not self.f_inactive.isChecked(),
             sort_by=self._sort_by,
             sort_dir=self._sort_dir,
-            limit=PAGE_SIZE,
-            offset=self._page * PAGE_SIZE,
+            limit=self.page_size,
+            offset=self._page * self.page_size,
         )
         self._total = result["total"]
         self._populate(result["rows"])
@@ -199,49 +180,7 @@ class SuppliersView(QWidget):
                       {"label": "Total balance owed to suppliers", "value": total,
                        "money": True}]}
         company = self.ctx.company.get_company()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            if fmt == "xlsx":
-                suggested = str(Path.home() / f"suppliers_{stamp}.xlsx")
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self, "Save suppliers as", suggested, "Excel files (*.xlsx)")
-                if not chosen:
-                    return
-                path = to_xlsx(report, company, chosen)
-                QMessageBox.information(self, "Exported", f"Saved to:\n{path}")
-            else:   # pdf -> open for printing
-                path = to_pdf(report, company, os.path.join(
-                    tempfile.gettempdir(), f"suppliers_{stamp}.pdf"))
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
-
-    def _update_pagination(self) -> None:
-        pages = max(1, (self._total + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.page_label.setText(f"Page {self._page + 1} of {pages}   ({self._total} suppliers)")
-        self.prev_btn.setEnabled(self._page > 0)
-        self.next_btn.setEnabled(self._page + 1 < pages)
-
-    def _prev(self) -> None:
-        if self._page > 0:
-            self._page -= 1
-            self._reload()
-
-    def _next(self) -> None:
-        if (self._page + 1) * PAGE_SIZE < self._total:
-            self._page += 1
-            self._reload()
-
-    def _on_sort(self, col: int) -> None:
-        key = COLUMNS[col][1]
-        if not key:
-            return
-        if self._sort_by == key:
-            self._sort_dir = "desc" if self._sort_dir == "asc" else "asc"
-        else:
-            self._sort_by, self._sort_dir = key, "asc"
-        self._page = 0
-        self._reload()
+        export_report(self, report, company, fmt, "suppliers", "suppliers")
 
     def _open_ledger(self) -> None:
         sid = self._selected_id()
@@ -250,13 +189,6 @@ class SuppliersView(QWidget):
                                    "Please select a supplier first.")
             return
         LedgerDialog(self, self.pay_ctl, sid).exec()
-
-    def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.UserRole) if item else None
 
     # -- actions ------------------------------------------------------
     def _add(self) -> None:

@@ -125,11 +125,8 @@ class SettingsView(QWidget):
         self.language = QComboBox()
         self.language.addItem("English", "en")
         self.language.addItem("اردو (Urdu)", "ur")
-        self.touch_mode = QCheckBox(
-            "Touchscreen mode (show an on-screen number pad on the Sale screen)")
         disp_form.addRow("Appearance", self.theme)
         disp_form.addRow("Language", self.language)
-        disp_form.addRow("", self.touch_mode)
         disp_hint = QLabel("Urdu covers the counter screens (Sale, menu, receipt). "
                            "A language change applies after you log out and back in.")
         disp_hint.setWordWrap(True)
@@ -305,7 +302,6 @@ class SettingsView(QWidget):
         self.language.setCurrentIndex(max(0, self.language.findData(self._orig_language)))
         self.theme.setCurrentIndex(max(0, self.theme.findData(
             "dark" if str(c.get("theme") or "light").lower() == "dark" else "light")))
-        self.touch_mode.setChecked(bool(c.get("touch_mode", 0)))
         mu = c.get("currency_minor_units", 100) or 100
         sym = c.get("currency_symbol") or "Rs"
         self.cash_opening.setPrefix(f"{sym} ")
@@ -346,7 +342,6 @@ class SettingsView(QWidget):
             "invoice_prefix": self.invoice_prefix.text().strip() or "INV",
             "invoice_footer": self.invoice_footer.text().strip(),
             "language": self.language.currentData(),
-            "touch_mode": 1 if self.touch_mode.isChecked() else 0,
             "theme": self.theme.currentData(),
             "cash_opening_minor": money.to_minor(
                 self.cash_opening.value(), self.minor_units.currentData() or 100),

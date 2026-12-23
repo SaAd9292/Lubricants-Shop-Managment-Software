@@ -9,28 +9,21 @@ shortage stays visible for an admin to investigate.
 from __future__ import annotations
 
 from ..app_context import AppContext
-from ..core import money
-from ..core.exceptions import LubriPosError
+from ..core.exceptions import ValidationError
 from ..core.logging_config import get_logger
 from ..core.session import current_session
 from ..services.cash_service import CashService
+from .base_controller import BaseController
 
 log = get_logger(__name__)
 
 
-class CashController:
+class CashController(BaseController):
+    _subject = "Cash"
+
     def __init__(self, ctx: AppContext) -> None:
-        self.ctx = ctx
+        super().__init__(ctx)
         self.cash = CashService(ctx.db)
-
-    # -- currency -----------------------------------------------------
-    def currency(self) -> tuple[str, int]:
-        c = self.ctx.company.get_company()
-        return c.get("currency_symbol", "Rs"), c.get("currency_minor_units", 100)
-
-    def fmt(self, minor: int) -> str:
-        sym, mu = self.currency()
-        return money.format_money(int(minor or 0), sym, mu)
 
     # -- reads --------------------------------------------------------
     def expected_cash(self, day: str | None = None) -> int:
@@ -38,10 +31,6 @@ class CashController:
         takings (its cash in minus cash out), not the total business Cash in
         Hand — the system figure reports use."""
         return self.cash.todays_takings(day)
-
-    def total_cash_in_hand(self) -> int:
-        """The system Cash in Hand (running total) — what every report uses."""
-        return self.cash.current()
 
     def last_count(self) -> dict | None:
         return self.cash.last_count()
@@ -52,18 +41,13 @@ class CashController:
         """counted_major is the physically-counted cash in currency units, for
         `day` (default today). Returns (ok, msg, {count_date, counted_minor,
         expected_minor, difference_minor})."""
-        _, mu = self.currency()
-        try:
-            user = current_session.require_authenticated()
-        except LubriPosError as exc:
-            return False, str(exc), None
-        try:
-            counted_minor = money.to_minor(counted_major or 0, mu)
-        except (ValueError, ArithmeticError):
-            return False, "Enter a valid counted amount.", None
-        if counted_minor < 0:
-            return False, "Counted cash cannot be negative.", None
-        try:
+        def op(user):
+            try:
+                counted_minor = self.to_minor(counted_major or 0)
+            except (ValueError, ArithmeticError):
+                raise ValidationError("Enter a valid counted amount.")
+            if counted_minor < 0:
+                raise ValidationError("Counted cash cannot be negative.")
             data = self.cash.record_count(counted_minor, day=day, notes=notes,
                                           user_id=user.id)
             self.ctx.audit.record(
@@ -75,7 +59,5 @@ class CashController:
             log.info("Cash count recorded: counted=%s expected=%s diff=%s",
                      data["counted_minor"], data["expected_minor"],
                      data["difference_minor"])
-            return True, "ok", data
-        except Exception as exc:  # pragma: no cover
-            log.exception("Cash count failed")
-            return False, f"Unexpected error: {exc}", None
+            return data
+        return self._run(current_session.require_authenticated, op, "Cash count")
