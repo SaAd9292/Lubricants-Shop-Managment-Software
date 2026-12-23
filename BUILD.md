@@ -46,8 +46,18 @@ needed) and double-click to run.
   your PC" warning the first time (click *More info → Run anyway*). To remove
   it for customers you'd buy a code-signing certificate — optional, later.
 
-## Optional: installer
+## Installer (for shops + auto-update)
 
-`Penguix.exe` is portable and needs no installer. If you later want a proper
-Start-menu installer, **Inno Setup** (free) can wrap `dist\Penguix.exe` in a
-few lines — ask and I'll generate the script.
+`Penguix.exe` is portable, but shops get a proper Start-menu installer. The Inno
+Setup script already exists (`installer\penguix_installer.iss`); build it with:
+
+```
+.\installer\build_installer.bat
+```
+
+It auto-locates `ISCC.exe` (it checks both Program Files paths, the per-user
+`%LOCALAPPDATA%\Programs\Inno Setup 6`, `PATH`, and the registry), so you do **not**
+hardcode the compiler path. Output: `installer\output\Penguix-Setup-<version>.exe`.
+If `ISCC.exe` isn't found, install Inno Setup 6 from https://jrsoftware.org/isdl.php
+(or double-click the `.iss` and press F9). Full release + signing steps are in
+`docs/AUTO_UPDATE.md`.

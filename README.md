@@ -7,7 +7,7 @@ currency, tax, language) comes entirely from the `company_settings` table —
 nothing is hardcoded, so the same build serves any business.
 
 **Stack:** Python 3.13+ · PySide6 · SQLite (WAL) · ReportLab · OpenPyXL · MVC + service layer
-**Platform:** Windows desktop. **Version:** 0.5.9  ·  **Schema version:** 10
+**Platform:** Windows desktop. **Version:** 2.4.9  ·  **Schema version:** 35
 
 ---
 
@@ -119,21 +119,25 @@ Rule of thumb: **views never touch the database; services never import Qt.**
   itemised purchase report, and an optional "amount paid now" (credit purchases).
 - **Supplier Payables** — track what the shop owes each supplier, record payments,
   per-supplier ledger. (Kept out of the P&L — buying stock isn't an expense.)
-- **POS / Sales** — barcode scan, category-filtered product search, cart, configurable
-  GST, transactional stock decrement, named payment accounts (Cash/Bank/EasyPaisa/JazzCash),
-  optional customer attach + "reorder from history".
+- **POS / Sales** — keyboard-driven native entry form (type-ahead + barcode scan),
+  piece/carton pricing, configurable GST, transactional stock decrement, an editable
+  sale date (admin-only), and an optional customer attach for credit (udhaar) sales.
+  **Cash-only:** the shop takes Cash or Credit (udhaar); the old Bank/EasyPaisa/JazzCash
+  payment-account pickers were removed in Dec 2026 (tables kept for legacy history).
 - **Returns** — partial / line-level returns by invoice: pick quantities, refund, restock.
 - **Customers** — optional directory keyed on (name, phone); per-customer purchase history
   ("which oil did they buy?") and one-click reorder into the cart.
 - **Invoices / receipt** — 80 mm thermal receipt + A4 ReportLab PDF, print, reprint;
   shop logo + configurable footer.
 - **Expenses** — categorised tracking with date filters and per-row edit/delete.
-- **Reports** — 8 reports (daily day-close, monthly, profit, stock, low stock, purchases,
-  expenses, tax), each with PDF + Excel export + print; profit/day-close are net of returns.
+- **Reports** — daily day-close, monthly, profit, stock, low stock, purchases, expenses,
+  tax, cash-in-hand ledger (+ daily variant), product list, and per-product history —
+  each with PDF + Excel export + print; profit/day-close are net of returns.
 - **Dashboard** — today/week/month toggle, sales trend chart, sales/profit/expenses,
   stock value, low-stock + inactive-product alerts.
 - **Settings (tabbed, admin-only)** — Shop · Currency & Invoice · Display (theme +
-  language) · Tax · Payment Accounts · Updates · Danger Zone (flush).
+  language) · Tax · Cash Drawer (opening float + date) · Expense Categories · Updates ·
+  Danger Zone (flush).
 - **Localization** — English / Urdu toggle (counter screens, LTR).
 - **Backup & restore** — whole-database online backup, daily auto-backup, restore,
   choose-save-location, configurable auto-backup folder.
@@ -143,16 +147,18 @@ Rule of thumb: **views never touch the database; services never import Qt.**
 
 ## Tests
 
-19 headless suites run against an isolated temp database (`LUBRIPOS_HOME`), and run
-automatically in CI on every push (`.github/workflows/tests.yml`):
+38 headless suites run against an isolated temp database (`LUBRIPOS_HOME`), and run
+automatically in CI on every push (`.github/workflows/tests.yml`), which also runs
+`compileall` + `pyflakes` (an unused import fails the build):
 
 ```bash
 for t in tests/test_*.py; do python "$t"; done
 ```
 
-`test_foundation · products · purchases · sales · invoice · expenses · reports · backup ·
-users · pricing · stock_adjust · payment_accounts · permissions · returns · payables ·
-customers · i18n · update · flush`
+They cover foundation, products/pricing/stock, purchases/payables, sales/returns/discounts,
+invoices, customers, expenses, reports, backup/flush, users/permissions, cash
+(in-hand/ledger/count), the auto-updater, i18n, the consistency guards, and view
+structure. Run `ls tests/test_*.py` for the full list.
 
 ---
 
