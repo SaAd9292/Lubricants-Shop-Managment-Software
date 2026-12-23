@@ -799,8 +799,8 @@ class CustomerSalesLedgerDialog(QDialog):
         self.head = QLabel("")
         self.head.setObjectName("PageTitle")
         root.addWidget(self.head)
-        sub = QLabel("Every sale, itemised (cash and udhaar). Grand total is "
-                     "turnover, not money owed — see the plain Ledger for the balance.")
+        sub = QLabel("Every sale, itemised (cash and udhaar). For the balance "
+                     "owed, see the plain Ledger.")
         sub.setObjectName("Muted")
         sub.setWordWrap(True)
         root.addWidget(sub)
@@ -836,10 +836,6 @@ class CustomerSalesLedgerDialog(QDialog):
         self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         root.addWidget(self.tbl, 1)
-
-        self.totals_lbl = QLabel("")
-        self.totals_lbl.setStyleSheet("font-weight:700;")
-        root.addWidget(self.totals_lbl)
 
         bar = QHBoxLayout()
         print_btn = QPushButton("Print / PDF")
@@ -963,12 +959,6 @@ class CustomerSalesLedgerDialog(QDialog):
         self.tbl.resizeColumnsToContents()
         self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
-        df, _dt = self._range()
-        period = "all dates" if not df else f"{df} to {_dt}"
-        self.totals_lbl.setText(
-            f"{data['sale_count']} bills   ·   {data['total_qty']} items   ·   "
-            f"Total ({period}):  {fmt(data['total_amount'])}")
-
     # -- print / export ----------------------------------------------
     def _report(self) -> dict:
         data = self._load()
@@ -1015,16 +1005,12 @@ class CustomerSalesLedgerDialog(QDialog):
         sub = cust["name"] + (f"  ·  {cust['phone']}" if cust.get("phone") else "")
         if df:
             sub += f"  ·  {df} to {dt_to}"
-        summary = [
-            {"label": "Bills", "value": data["sale_count"]},
-            {"label": "Items", "value": data["total_qty"]},
-            {"label": "Total sales (turnover)", "value": data["total_amount"],
-             "money": True},
-        ]
+        # No Bills / Items / Total-turnover summary on the customer statement
+        # (Saad's request): each bill keeps its own total, but no grand total.
         return {
             "key": "customer_sales_ledger", "title": "Customer Sales Ledger",
             "subtitle": sub, "layout": "sections", "orientation": "portrait",
-            "sections": sections, "summary": summary,
+            "sections": sections, "summary": [],
         }
 
     def _export(self, fmt: str) -> None:
