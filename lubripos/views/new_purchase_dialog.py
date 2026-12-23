@@ -26,21 +26,29 @@ from PySide6.QtWidgets import (
 from ..controllers.purchase_controller import PurchaseController
 from ..core import money
 from .entry_common import ProductEntryMixin, fill_cart, type_ahead, units_per_carton
+from .list_common import select_record
 from .product_picker_dialog import ProductPickerDialog
 
 CART_COLS = ["Product", "Qty", "Unit cost/pc", "Disc", "Line total", ""]
 
 
 class NewPurchaseDialog(ProductEntryMixin, QDialog):
-    def __init__(self, controller: PurchaseController) -> None:
+    def __init__(self, controller: PurchaseController,
+                 purchase: dict | None = None) -> None:
         super().__init__()
         self.controller = controller
+        # When `purchase` is given the dialog edits that bill's lines in place
+        # (via controller.edit_lines) instead of creating a new purchase.
+        self._purchase = purchase
+        self._edit_id = purchase["id"] if purchase else None
+        self._editing_row: int | None = None    # cart row loaded in the entry fields
         self._symbol, self._minor_units = controller.currency()
         self._decimals = max(0, len(str(self._minor_units)) - 1)
         self._cart: list[dict] = []        # {product_id, name, qty, cost_minor, disc_minor}
         self._name_index: dict[str, dict] = {}
         self._grand_minor = 0
-        self.setWindowTitle("New Purchase")
+        self.setWindowTitle(f"Edit Purchase #{self._edit_id}"
+                            if self._edit_id else "New Purchase")
         # behave like a normal window: movable, minimize / maximize / close
         # buttons, and freely resizable.
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
@@ -50,6 +58,8 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         self._cart_sized = False
         self._build_ui()
         self._refresh_products()
+        if self._purchase is not None:
+            self._load_for_edit(self._purchase)
 
     # how many cart rows are visible before the cart scrolls internally
     _VISIBLE_ROWS = 5
@@ -87,14 +97,15 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         root.setContentsMargins(28, 24, 28, 22)
         root.setSpacing(16)
 
-        title = QLabel("New Purchase")
-        title.setObjectName("PageTitle")
-        root.addWidget(title)
+        self.title_lbl = QLabel("New Purchase")
+        self.title_lbl.setObjectName("PageTitle")
+        root.addWidget(self.title_lbl)
 
         hint = QLabel("Enter moves to the next field; Enter on Disc adds the item. "
                       "Select a cart row and press Delete to remove it.")
         hint.setObjectName("Muted")
         root.addWidget(hint)
+        self._hint = hint
 
         # ---- header: two pairs per row to save vertical space ----
         #   Supplier | Date
@@ -192,6 +203,7 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         disc_row.addWidget(self.line_disc, 1)
         add_btn = QPushButton("Add item")
         add_btn.clicked.connect(self._add_line)
+        self.add_btn = add_btn
         disc_row.addWidget(add_btn)
         disc_wrap = QWidget(); disc_wrap.setLayout(disc_row)
         entry.addWidget(QLabel("Disc (line)"), 1, 0)
@@ -230,6 +242,7 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.setMinimumHeight(190)
         self.table.cellClicked.connect(self._on_cart_cell)
+        self.table.cellDoubleClicked.connect(self._edit_cart_row)
         self.table.installEventFilter(self)
         root.addWidget(self.table)
 
@@ -298,6 +311,7 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         save = QPushButton("Save purchase")
         save.setAutoDefault(False); save.setDefault(False)   # Enter must not save
         save.clicked.connect(self._save)
+        self.save_btn = save
         actions_wrap = QWidget()
         actions = QHBoxLayout(actions_wrap)
         actions.setContentsMargins(0, 0, 0, 0)
@@ -331,8 +345,11 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         if p:
             self.prod.setText(p["name"])
             self._update_unit_hint()
-            self._apply_unit_cost(p)       # cost per piece OR per carton
-            self.line_disc.setValue(0)
+            # correcting a saved line: keep what the supplier's bill charged. The
+            # new product's current cost would silently change the bill total.
+            if self._editing_row is None:
+                self._apply_unit_cost(p)   # cost per piece OR per carton
+                self.line_disc.setValue(0)
             self.qty.setFocus()
             self.qty.selectAll()
 
@@ -420,6 +437,16 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
                                    "The line discount can't exceed the line total.")
             self.line_disc.setFocus()
             return
+        if self._editing_row is not None:
+            ln = self._cart[self._editing_row]
+            # names aren't unique, so an unchanged name keeps its own product
+            if p["name"] != ln["name"]:
+                ln["product_id"], ln["name"] = p["id"], p["name"]
+            ln.update(qty=qty, cost_minor=cost_minor, disc_minor=disc_minor)
+            self._render_cart()
+            self._recompute()
+            self._reset_entry()
+            return
         # same product at the same per-piece cost? merge — adding BOTH quantities
         # and discounts so an absorbed carton remainder stays exact across repeats
         for ln in self._cart:
@@ -432,15 +459,44 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
                                "cost_minor": cost_minor, "disc_minor": disc_minor})
         self._render_cart()
         self._recompute()
+        self._reset_entry()
+
+    def _reset_entry(self) -> None:
         # reset entry row, cursor back on Product. The unit (Piece / Carton) is
         # deliberately KEPT so a run of carton items doesn't revert each time;
         # change it only when you want a different unit.
+        self._editing_row = None
+        self.add_btn.setText("Add item")
         self.prod.clear()
         self.qty.setValue(1)
         self.unit_hint.clear()
         self.cost.setValue(0)
         self.line_disc.setValue(0)
         self.prod.setFocus()
+
+    def _edit_cart_row(self, row: int, col: int) -> None:
+        """Edit mode: load a saved line into the entry fields to correct it."""
+        if (self._edit_id is None or col == len(CART_COLS) - 1
+                or not 0 <= row < len(self._cart)):
+            return
+        ln = self._cart[row]
+        self._editing_row = row
+        self.add_btn.setText("Update item")
+        self.prod.setText(ln["name"])
+        self.unit.setCurrentIndex(self.unit.findData("piece"))   # lines are in pieces
+        self._update_unit_hint()
+        self.qty.setValue(ln["qty"])
+        self.cost.setValue(ln["cost_minor"] / self._minor_units)
+        self.line_disc.setValue(ln["disc_minor"] / self._minor_units)
+        self.prod.setFocus()
+        self.prod.selectAll()
+
+    def _drop_row(self, row: int) -> None:
+        self._cart.pop(row)
+        if self._editing_row is not None:      # row numbers shifted under the edit
+            self._reset_entry()
+        self._render_cart()
+        self._recompute()
 
     def _render_cart(self) -> None:
         fill_cart(self.table, [
@@ -451,16 +507,12 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
 
     def _on_cart_cell(self, row: int, col: int) -> None:
         if col == len(CART_COLS) - 1 and 0 <= row < len(self._cart):
-            self._cart.pop(row)
-            self._render_cart()
-            self._recompute()
+            self._drop_row(row)
 
     def _remove_selected(self) -> None:
         row = self.table.currentRow()
         if 0 <= row < len(self._cart):
-            self._cart.pop(row)
-            self._render_cart()
-            self._recompute()
+            self._drop_row(row)
 
     # -- totals -------------------------------------------------------
     def _recompute(self) -> None:
@@ -489,9 +541,84 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         else:
             self.credit_lbl.setText("Paid in full.")
 
+    # -- edit mode ----------------------------------------------------
+    def _load_for_edit(self, p: dict) -> None:
+        """Prefill the form from an existing purchase so its lines can be edited.
+        Double-click a line to correct it; on Save only the NET stock change per
+        product is applied."""
+        mu = self._minor_units or 100
+        self.title_lbl.setText(f"Edit Purchase #{p['id']}")
+        self.save_btn.setText("Save changes")
+        self._hint.setText(
+            "Double-click a line to correct its product, quantity, cost or discount, "
+            "then press Update item. Changing the product keeps the bill's cost. "
+            "Past sales are not changed.")
+        select_record(self.supplier, p.get("supplier_id"),
+                      p.get("supplier_name") or "")
+        qd = QDate.fromString((p.get("purchase_date") or "")[:10], "yyyy-MM-dd")
+        if qd.isValid():
+            self.date.setDate(qd)
+        self.invoice_no.setText(p.get("supplier_invoice_no") or "")
+        self.notes.setText(p.get("notes") or "")
+        self._cart = [{
+            "product_id": it["product_id"],
+            "name": it.get("product_name") or "(removed product)",
+            "qty": it["qty"],
+            "cost_minor": it["unit_cost_minor"],
+            "disc_minor": it.get("discount_minor", 0) or 0,
+        } for it in p.get("items", [])]
+        # a product deactivated since isn't in the type-ahead list, but its line
+        # must still be correctable
+        for ln in self._cart:
+            self._name_index.setdefault(ln["name"].strip().lower(), {
+                "id": ln["product_id"], "name": ln["name"],
+                "purchase_price_minor": ln["cost_minor"], "units_per_carton": 1})
+        self._render_cart()
+        # block the valueChanged signals while we seed the totals, then recompute
+        for w in (self.bill_disc, self.adv_tax, self.paid):
+            w.blockSignals(True)
+        self.bill_disc.setValue((p.get("discount_minor") or 0) / mu)
+        self.adv_tax.setValue((p.get("tax_minor") or 0) / mu)
+        self.paid.setValue((p.get("amount_paid_minor") or 0) / mu)
+        for w in (self.bill_disc, self.adv_tax, self.paid):
+            w.blockSignals(False)
+        self._recompute()
+
+    def _confirm_edit(self, lines: list[dict]) -> bool:
+        """Spell out what saving changes, so a slip is caught before it is kept."""
+        p, fmt = self._purchase, self.controller.fmt
+        moves = self.controller.preview_edit(self._edit_id, lines)
+        notes = [f"Stock of {m['name']}: {m['stock_from']} to {m['stock_to']}"
+                 for m in moves]
+        # only a product this edit LOWERS; one still negative but rising is fine
+        below = [m["name"] for m in moves if m["stock_to"] < min(0, m["stock_from"])]
+        if below:
+            notes.append("\nWARNING: some of this stock was already sold. These will "
+                         "go BELOW ZERO: " + ", ".join(below) + "\n")
+        if self._grand_minor != p["total_minor"]:
+            notes.append(f"Bill total: {fmt(p['total_minor'])} to "
+                         f"{fmt(self._grand_minor)} (changes what you owe the supplier)")
+        paid = money.to_minor(self.paid.value(), self._minor_units)
+        if paid != p["amount_paid_minor"]:
+            notes.append(f"Amount paid: {fmt(p['amount_paid_minor'])} to {fmt(paid)} "
+                         "(changes cash in hand from the bill's date onwards)")
+        if not notes:
+            return True
+        return QMessageBox.question(
+            self, "Save these changes?", "\n".join(notes),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
     # -- save ---------------------------------------------------------
     def _save(self) -> None:
-        if self.supplier.currentData() is None:
+        if self._editing_row is not None:
+            QMessageBox.information(self, "Finish the item",
+                                   "Press Update item first, then save.")
+            return
+        # an old bill saved without a supplier stays editable; the service still
+        # insists on one when a balance is owed
+        no_supplier_ok = (self._purchase is not None
+                          and self._purchase.get("supplier_id") is None)
+        if self.supplier.currentData() is None and not no_supplier_ok:
             QMessageBox.warning(self, "Supplier required", "Please select a supplier.")
             return
         if not self._cart:
@@ -500,18 +627,42 @@ class NewPurchaseDialog(ProductEntryMixin, QDialog):
         lines = [{"product_id": ln["product_id"], "qty": ln["qty"],
                   "unit_cost": ln["cost_minor"] / self._minor_units,
                   "discount": ln["disc_minor"] / self._minor_units} for ln in self._cart]
-        ok, msg, _ = self.controller.create(
-            supplier_id=self.supplier.currentData(),
-            lines=lines,
-            purchase_date=self.date.date().toString("yyyy-MM-dd") + " 00:00:00",
-            supplier_invoice_no=self.invoice_no.text().strip() or None,
-            notes=self.notes.text().strip() or None,
-            amount_paid=self.paid.value(),
-            discount=self.bill_disc.value(),
-            tax=self.adv_tax.value(),
-        )
+        date_str = self.date.date().toString("yyyy-MM-dd") + " 00:00:00"
+        if self._edit_id is not None:
+            if not self._confirm_edit(lines):
+                return
+            # an unchanged day keeps its stored time, so the bill doesn't move
+            # within that day's ledger
+            old_date = self._purchase.get("purchase_date") or ""
+            if old_date[:10] == date_str[:10]:
+                date_str = old_date
+            ok, msg, _ = self.controller.edit_lines(
+                self._edit_id,
+                supplier_id=self.supplier.currentData(),
+                lines=lines,
+                purchase_date=date_str,
+                # "" clears the field; None would mean "leave as it was"
+                supplier_invoice_no=self.invoice_no.text().strip(),
+                notes=self.notes.text().strip(),
+                amount_paid=self.paid.value(),
+                discount=self.bill_disc.value(),
+                tax=self.adv_tax.value(),
+            )
+            saved_msg = "Purchase updated. Past sales were not changed."
+        else:
+            ok, msg, _ = self.controller.create(
+                supplier_id=self.supplier.currentData(),
+                lines=lines,
+                purchase_date=date_str,
+                supplier_invoice_no=self.invoice_no.text().strip() or None,
+                notes=self.notes.text().strip() or None,
+                amount_paid=self.paid.value(),
+                discount=self.bill_disc.value(),
+                tax=self.adv_tax.value(),
+            )
+            saved_msg = "Purchase recorded and stock updated."
         if ok:
-            QMessageBox.information(self, "Saved", "Purchase recorded and stock updated.")
+            QMessageBox.information(self, "Saved", saved_msg)
             self.accept()
         else:
             QMessageBox.warning(self, "Could not save", msg)

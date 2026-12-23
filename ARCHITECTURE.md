@@ -262,7 +262,9 @@ short stock. Used to migrate a paper backlog quickly.
 stock**, set each product's cost basis to the discounted per-unit cost, apply
 markup to suggest a new sale price, and record `amount_paid` (remainder becomes
 a supplier payable). Admin can `delete_purchase` (password-gated; reverses stock
-and payable, blocked if the stock was already sold).
+and payable; stock may go below zero if some was sold, after a warning). Admin can
+also edit a saved purchase's lines (`update_purchase_lines`): the bill total and
+supplier payable follow the edited rates, product prices do not change.
 
 ### 8.4 Return (with or without receipt)
 

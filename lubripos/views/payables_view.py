@@ -8,6 +8,7 @@ non-admins).
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QEvent, QTimer, QDate
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDateEdit,
     QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
@@ -19,7 +20,8 @@ from ..app_context import AppContext
 from ..core.session import current_session
 from ..controllers.payable_controller import PayableController
 from ..ui.widgets import DataTable, resize_within_screen
-from .list_common import open_as_pdf
+from .list_common import export_report, open_as_pdf
+from .supplier_adjust_dialog import SupplierAdjustDialog
 from ..core import money
 
 # Supplier payments come out of the single cash till. Bank/EasyPaisa/JazzCash
@@ -94,6 +96,19 @@ class PayablesView(QWidget):
         payments_btn.setToolTip("List and print all payments made to suppliers")
         payments_btn.clicked.connect(self._open_payments)
         filters.addWidget(payments_btn)
+        detail_btn = QPushButton("Detailed ledger")
+        detail_btn.setObjectName("Secondary")
+        detail_btn.setToolTip("Itemised statement for the selected supplier: "
+                              "every purchase broken into its products")
+        detail_btn.clicked.connect(self._open_purchase_ledger)
+        filters.addWidget(detail_btn)
+        if self._is_admin:
+            adjust_btn = QPushButton("Adjust balance")
+            adjust_btn.setObjectName("Secondary")
+            adjust_btn.setToolTip("Manually correct what we owe the selected "
+                                  "supplier (does not affect cash or stock)")
+            adjust_btn.clicked.connect(self._adjust_balance)
+            filters.addWidget(adjust_btn)
         refresh = QPushButton("Refresh")
         refresh.setObjectName("Secondary")
         refresh.clicked.connect(self._reload)
@@ -199,6 +214,37 @@ class PayablesView(QWidget):
         if not sel:
             return
         LedgerDialog(self, self.controller, sel[0]).exec()
+
+    def _open_purchase_ledger(self) -> None:
+        sel = self._selected()
+        if not sel:
+            QMessageBox.information(self, "No selection", "Select a supplier first.")
+            return
+        SupplierPurchaseLedgerDialog(self, self.controller, sel[0]).exec()
+
+    def _adjust_balance(self) -> None:
+        sel = self._selected()
+        if not sel:
+            QMessageBox.information(self, "No selection", "Select a supplier first.")
+            return
+        supplier_id, name = sel
+        # current balance owed, from the row that is selected
+        bal = self.controller.ledger(supplier_id)["balance"]
+        dlg = SupplierAdjustDialog(self, name, bal, self.controller.fmt)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        data = dlg.values()
+        ok, msg, _ = self.controller.adjust_balance(
+            supplier_id, data["amount"], reason=data["reason"],
+            notes=data["notes"], adjust_date=data["date"])
+        if not ok:
+            QMessageBox.warning(self, "Adjustment failed", msg)
+            return
+        self._reload()
+        QMessageBox.information(
+            self, "Balance adjusted",
+            f"{name}'s balance was corrected.\nNew balance owed: "
+            f"{self.controller.fmt(self.controller.ledger(supplier_id)['balance'])}")
 
 
 class RecordPaymentDialog(QDialog):
@@ -518,3 +564,254 @@ class LedgerDialog(QDialog):
                     self.tbl.setItem(r, c, QTableWidgetItem("" if val is None else str(val)))
         self.tbl.resizeColumnsToContents()
         self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+
+
+class SupplierPurchaseLedgerDialog(QDialog):
+    """Read-only ITEMISED purchase statement for one supplier: every purchase
+    bill broken into its product lines (qty, unit cost, per-line discount, line
+    total) with each bill's own discount, tax and total, plus what was paid at
+    purchase and what was left on credit.
+
+    The buying-side twin of CustomerSalesLedgerDialog. This is a purchase/stock
+    statement, NOT the payables money ledger (LedgerDialog): later payments and
+    debit-note returns are not listed here, so nothing is double-counted."""
+
+    COLS = ["Date", "Bill / Product", "Qty", "Unit cost", "Discount", "Line total"]
+
+    def __init__(self, parent, controller: PayableController, supplier_id: int) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self.supplier_id = supplier_id
+        try:
+            name = controller.purchase_ledger(supplier_id)["supplier"]["name"]
+        except Exception:
+            name = ""
+        self.setWindowTitle(f"Purchase ledger — {name}")
+        self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint
+                            | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(760, 500)
+        resize_within_screen(self, 1150, 740)
+        self._build()
+        self._refresh()
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        self.head = QLabel("")
+        self.head.setObjectName("PageTitle")
+        root.addWidget(self.head)
+        sub = QLabel("Every purchase, itemised. Totals are what was bought, not "
+                     "the balance owed — see the plain Ledger for the payable.")
+        sub.setObjectName("Muted")
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        bar = QHBoxLayout()
+        self.all_cb = QCheckBox("All dates")
+        self.all_cb.setChecked(True)
+        self.all_cb.stateChanged.connect(self._on_toggle)
+        bar.addWidget(self.all_cb)
+        bar.addWidget(QLabel("From"))
+        self.d_from = QDateEdit()
+        self.d_from.setCalendarPopup(True)
+        self.d_from.setDisplayFormat("dd MMM yyyy")
+        self.d_from.setDate(QDate.currentDate().addMonths(-1))
+        self.d_from.setEnabled(False)
+        self.d_from.dateChanged.connect(lambda _=None: self._refresh())
+        bar.addWidget(self.d_from)
+        bar.addWidget(QLabel("To"))
+        self.d_to = QDateEdit()
+        self.d_to.setCalendarPopup(True)
+        self.d_to.setDisplayFormat("dd MMM yyyy")
+        self.d_to.setDate(QDate.currentDate())
+        self.d_to.setEnabled(False)
+        self.d_to.dateChanged.connect(lambda _=None: self._refresh())
+        bar.addWidget(self.d_to)
+        bar.addStretch(1)
+        root.addLayout(bar)
+
+        self.tbl = DataTable(0, len(self.COLS))
+        self.tbl.placeholder = "No purchases in this period."
+        self.tbl.setHorizontalHeaderLabels(self.COLS)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        root.addWidget(self.tbl, 1)
+
+        self.totals_lbl = QLabel("")
+        self.totals_lbl.setStyleSheet("font-weight:700;")
+        root.addWidget(self.totals_lbl)
+
+        foot = QHBoxLayout()
+        print_btn = QPushButton("Print / PDF")
+        print_btn.setObjectName("Secondary")
+        print_btn.clicked.connect(lambda: self._export("pdf"))
+        excel_btn = QPushButton("Export Excel")
+        excel_btn.setObjectName("Secondary")
+        excel_btn.clicked.connect(lambda: self._export("xlsx"))
+        foot.addWidget(print_btn)
+        foot.addWidget(excel_btn)
+        foot.addStretch(1)
+        close = QPushButton("Close")
+        close.setObjectName("Secondary")
+        close.clicked.connect(self.accept)
+        foot.addWidget(close)
+        root.addLayout(foot)
+
+    def _range(self) -> tuple[str | None, str | None]:
+        if self.all_cb.isChecked():
+            return None, None
+        return (self.d_from.date().toString("yyyy-MM-dd"),
+                self.d_to.date().toString("yyyy-MM-dd"))
+
+    def _on_toggle(self) -> None:
+        on = not self.all_cb.isChecked()
+        self.d_from.setEnabled(on)
+        self.d_to.setEnabled(on)
+        self._refresh()
+
+    def _load(self) -> dict:
+        df, dt = self._range()
+        return self.controller.purchase_ledger(self.supplier_id, date_from=df, date_to=dt)
+
+    @staticmethod
+    def _bill_caption(p: dict) -> str:
+        inv = p["invoice"] or f"#{p['id']}"
+        cap = f"Bill {inv}"
+        if p.get("credit"):
+            cap += "  ·  on credit"
+        elif p.get("paid_at"):
+            cap += "  ·  paid"
+        if p.get("notes"):
+            cap += f"  —  {p['notes']}"
+        return cap
+
+    def _refresh(self) -> None:
+        data = self._load()
+        sup = data["supplier"]
+        fmt = self.controller.fmt
+        self.head.setText(sup["name"]
+                          + (f"   ·   {sup['phone']}" if sup.get("phone") else ""))
+
+        grey = QColor("#f2f2f2")
+        head_bg = QColor("#e6e6e6")
+        self.tbl.setRowCount(0)
+        r = 0
+
+        def _add_row():
+            nonlocal r
+            self.tbl.insertRow(r)
+            r += 1
+            return r - 1
+
+        for p in data["purchases"]:
+            row = _add_row()
+            dcell = QTableWidgetItem(p["date"])
+            cap = QTableWidgetItem(self._bill_caption(p))
+            f = cap.font(); f.setBold(True); cap.setFont(f); dcell.setFont(f)
+            self.tbl.setItem(row, 0, dcell)
+            self.tbl.setItem(row, 1, cap)
+            for col in (2, 3, 4, 5):
+                it = QTableWidgetItem("")
+                self.tbl.setItem(row, col, it)
+            for col in range(len(self.COLS)):
+                self.tbl.item(row, col).setBackground(head_bg)
+
+            for it in p["items"]:
+                row = _add_row()
+                self.tbl.setItem(row, 0, QTableWidgetItem(""))
+                self.tbl.setItem(row, 1, QTableWidgetItem("   " + it["product"]))
+                self.tbl.setItem(row, 2, _money_item(str(it["qty"])))
+                self.tbl.setItem(row, 3, _money_item(fmt(it["unit_cost"])))
+                self.tbl.setItem(row, 4, _money_item(
+                    fmt(it["line_discount"]) if it["line_discount"] else ""))
+                self.tbl.setItem(row, 5, _money_item(fmt(it["line_total"])))
+
+            row = _add_row()
+            label = "Bill total"
+            bits = []
+            if p.get("bill_discount"):
+                bits.append(f"less {fmt(p['bill_discount'])} bill discount")
+            if p.get("tax"):
+                bits.append(f"plus {fmt(p['tax'])} tax")
+            if bits:
+                label += "  (" + ", ".join(bits) + ")"
+            lab = QTableWidgetItem(label)
+            tot = _money_item(fmt(p["total"]))
+            f = lab.font(); f.setBold(True); lab.setFont(f); tot.setFont(f)
+            self.tbl.setItem(row, 1, lab)
+            self.tbl.setItem(row, 5, tot)
+            for col in (0, 2, 3, 4):
+                self.tbl.setItem(row, col, QTableWidgetItem(""))
+            for col in range(len(self.COLS)):
+                self.tbl.item(row, col).setBackground(grey)
+
+        # hide the Discount column (index 4) when no line in view has a discount
+        has_disc = any(it["line_discount"] for p in data["purchases"] for it in p["items"])
+        self.tbl.setColumnHidden(4, not has_disc)
+        # size money columns to their widest cell (bold totals clip otherwise),
+        # then let the Bill / Product column take the slack.
+        self.tbl.resizeColumnsToContents()
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+
+        df, _dt = self._range()
+        period = "all dates" if not df else f"{df} to {_dt}"
+        self.totals_lbl.setText(
+            f"{data['purchase_count']} bills   ·   {data['total_qty']} items   ·   "
+            f"Total purchases ({period}):  {fmt(data['total_amount'])}")
+
+    # -- print / export ----------------------------------------------
+    def _report(self) -> dict:
+        data = self._load()
+        sup = data["supplier"]
+        df, dt_to = self._range()
+        fmt = self.controller.fmt
+        # Show the Discount column only when some line has a discount; where shown,
+        # a zero line prints blank (not "Rs 0.00"), so it is pre-formatted text.
+        has_disc = any(it["line_discount"] for p in data["purchases"] for it in p["items"])
+        columns = [
+            _col("product", "Product"),
+            _col("qty", "Qty", "right"),
+            _col("unit_cost", "Unit cost", "right", True),
+        ]
+        if has_disc:
+            columns.append(_col("discount", "Discount", "right"))
+        columns.append(_col("line_total", "Line total", "right", True))
+        sections = []
+        for p in data["purchases"]:
+            rows = [{"product": it["product"], "qty": it["qty"],
+                     "unit_cost": it["unit_cost"],
+                     "discount": fmt(it["line_discount"]) if it["line_discount"] else "",
+                     "line_total": it["line_total"]} for it in p["items"]]
+            tlabel = "Bill total"
+            bits = []
+            if p.get("bill_discount"):
+                bits.append(f"less {self.controller.fmt(p['bill_discount'])} bill disc")
+            if p.get("tax"):
+                bits.append(f"plus {self.controller.fmt(p['tax'])} tax")
+            if bits:
+                tlabel += " (" + ", ".join(bits) + ")"
+            sections.append({
+                "name": f"{p['date']}  ·  {self._bill_caption(p)}",
+                "columns": columns, "rows": rows,
+                "total_label": tlabel, "total": p["total"]})
+        sub = sup["name"] + (f"  ·  {sup['phone']}" if sup.get("phone") else "")
+        if df:
+            sub += f"  ·  {df} to {dt_to}"
+        summary = [
+            {"label": "Bills", "value": data["purchase_count"]},
+            {"label": "Items", "value": data["total_qty"]},
+            {"label": "Total purchases", "value": data["total_amount"], "money": True},
+        ]
+        return {
+            "key": "supplier_purchase_ledger", "title": "Supplier Purchase Ledger",
+            "subtitle": sub, "layout": "sections", "orientation": "portrait",
+            "sections": sections, "summary": summary,
+        }
+
+    def _export(self, fmt: str) -> None:
+        company = self.controller.ctx.company.get_company()
+        report = self._report()
+        sup = report["subtitle"].split("  ·  ")[0].replace(" ", "_")
+        export_report(self, report, company, fmt, f"purchase_ledger_{sup}",
+                      "Purchase ledger export failed")

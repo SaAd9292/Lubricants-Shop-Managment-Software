@@ -108,8 +108,10 @@ class PurchasesView(PagedListMixin, QWidget):
         if current_session.is_admin:
             edit_btn = QPushButton("Edit purchase")
             edit_btn.setObjectName("Secondary")
-            edit_btn.setToolTip("Edit the supplier, date, bill no, note or amount "
-                                "paid (to change items, delete and re-enter)")
+            edit_btn.setToolTip("Edit this purchase — supplier, date, bill no, "
+                                "note, amount paid and the line items. Editing a "
+                                "line adjusts stock by the net change only; the "
+                                "bill's sales are not touched.")
             edit_btn.clicked.connect(self._edit_selected)
             footer.addWidget(edit_btn)
             self.del_btn = QPushButton("Delete purchase")
@@ -190,30 +192,32 @@ class PurchasesView(PagedListMixin, QWidget):
             QMessageBox.information(self, "Select a purchase", "Please select a row first.")
             return
         data = self.controller.get(pid)
-        dlg = PurchaseEditDialog(self.controller, data)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        v = dlg.values()
-        ok, msg, _ = self.controller.edit(
-            pid, supplier_id=v["supplier_id"], purchase_date=v["date"],
-            supplier_invoice_no=v["invoice_no"], notes=v["notes"],
-            amount_paid=v["amount_paid"])
-        if ok:
+        # Full editor: supplier/date/bill no/note AND the line items. Editing a
+        # line moves only the net stock change per product; the bill's sales are
+        # left alone (see PurchaseService.update_purchase_lines).
+        if NewPurchaseDialog(self.controller, data).exec():
             self._reset_and_reload()
-        else:
-            QMessageBox.warning(self, "Could not save", msg)
 
     def _delete_selected(self) -> None:
         pid = self._selected_id()
         if pid is None:
             QMessageBox.information(self, "Select a purchase", "Please select a row first.")
             return
+        text = ("Permanently delete this purchase? The stock it added will be "
+                "removed, and its balance owed to the supplier is reversed. This "
+                "cannot be undone. To correct a mistake, use Edit purchase instead.")
+        paid = self.controller.get(pid)["amount_paid_minor"]
+        if paid:
+            text += (f"\n\n{self.controller.fmt(paid)} was recorded as paid on this "
+                     "bill. It goes back into cash in hand.")
+        below = [f"{m['name']}: {m['stock_from']} to {m['stock_to']}"
+                 for m in self.controller.preview_edit(pid, []) if m["stock_to"] < 0]
+        if below:
+            shown = below[:15] + ([f"and {len(below) - 15} more"] if len(below) > 15 else [])
+            text += ("\n\nSome of this stock was already sold. These products will "
+                     "go BELOW ZERO:\n" + "\n".join(shown))
         confirm = QMessageBox.warning(
-            self, "Delete purchase",
-            "Permanently delete this purchase? The stock it added will be "
-            "removed, and its balance owed to the supplier is reversed. This "
-            "cannot be undone.\n\nIf any of these items were already sold, the "
-            "delete will be refused.",
+            self, "Delete purchase", text,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if confirm != QMessageBox.Yes:
             return

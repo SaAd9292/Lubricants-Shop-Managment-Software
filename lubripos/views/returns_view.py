@@ -30,6 +30,7 @@ _LEDGER_LABEL = "Credit to customer account"
 from ..app_context import AppContext
 from ..controllers.sale_controller import SaleController
 from ..core.session import current_session
+from ..services.sale_service import line_refund_minor
 from .no_receipt_return_dialog import NoReceiptReturnDialog
 
 COLUMNS = ["Product", "Sold", "Returned", "Return", "Unit Price", "Refund"]
@@ -42,7 +43,7 @@ class ReturnsView(QWidget):
         self.ctx = ctx
         self.controller = SaleController(ctx)
         self._sale: dict | None = None
-        self._rows: list[dict] = []   # {sale_item_id, unit_price_minor, spin, refund_item}
+        self._rows: list[dict] = []   # {sale_item_id, item, spin, refund_item}
         self._filter_on = False
         self._scan_buf = ""
         self._scan_last = 0.0
@@ -318,7 +319,7 @@ class ReturnsView(QWidget):
             self.table.setItem(r, C_REFUND, refund_item)
 
             self._rows.append({"sale_item_id": it["id"],
-                               "unit_price_minor": it["unit_price_minor"],
+                               "item": it,
                                "spin": spin, "refund_item": refund_item})
 
         status = sale.get("status")
@@ -343,15 +344,20 @@ class ReturnsView(QWidget):
         for row in self._rows:
             row["spin"].setValue(row["spin"].maximum())
 
+    def _row_refund(self, row: dict) -> int:
+        return line_refund_minor(self._sale, row["item"], row["spin"].value())
+
     def _recalc(self) -> None:
         total = 0
         for row in self._rows:
-            refund = row["spin"].value() * row["unit_price_minor"]
+            refund = self._row_refund(row)
             row["refund_item"].setText(self.controller.fmt(refund))
             total += refund
         self.total_lbl.setText("Refund:  " + self.controller.fmt(total))
         can = current_session.can("sale.void")
-        self.return_btn.setEnabled(can and total > 0)
+        # by quantity, not refund: a fully discounted item refunds nothing
+        self.return_btn.setEnabled(
+            can and any(row["spin"].value() > 0 for row in self._rows))
 
     def _process(self) -> None:
         if not self._sale:
@@ -362,7 +368,7 @@ class ReturnsView(QWidget):
             QMessageBox.information(self, "Nothing selected",
                                     "Set a Return quantity on at least one item.")
             return
-        total = sum(r["spin"].value() * r["unit_price_minor"] for r in self._rows)
+        total = sum(self._row_refund(r) for r in self._rows)
         confirm = QMessageBox.question(
             self, "Confirm return",
             f"Return the selected items from invoice {self._sale.get('invoice_no')}?\n\n"

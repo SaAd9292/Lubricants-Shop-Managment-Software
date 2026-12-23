@@ -185,6 +185,23 @@ CREATE TABLE IF NOT EXISTS supplier_payments (
 CREATE INDEX IF NOT EXISTS idx_suppay_supplier ON supplier_payments(supplier_id);
 CREATE INDEX IF NOT EXISTS idx_suppay_date     ON supplier_payments(payment_date);
 
+-- ---------- Supplier balance adjustments (manual corrections) ----------------
+-- A reconciliation entry that corrects what the ledger says we owe a supplier to
+-- the true agreed figure. amount_minor is SIGNED like the balance formula:
+-- positive = we owe MORE, negative = we owe LESS. Does NOT touch cash or stock.
+CREATE TABLE IF NOT EXISTS supplier_adjustments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    supplier_id   INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+    amount_minor  INTEGER NOT NULL CHECK (amount_minor <> 0),
+    reason        TEXT    NOT NULL,
+    notes         TEXT,
+    adjust_date   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+    created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_supadj_supplier ON supplier_adjustments(supplier_id);
+CREATE INDEX IF NOT EXISTS idx_supadj_date     ON supplier_adjustments(adjust_date);
+
 CREATE TABLE IF NOT EXISTS purchase_items (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     purchase_id     INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
