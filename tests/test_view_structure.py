@@ -76,7 +76,6 @@ EXPECTED = [
      ["_reload", "_populate", "_edit_selected", "_delete_selected", "_sync_btns"]),
     ("payables_view.py", "RecordPaymentDialog",
      ["_on_add_another", "values"]),
-    ("purchases_view.py", "PurchaseEditDialog", ["values", "_recompute"]),
     ("payables_view.py", "LedgerDialog", ["_reload", "_on_toggle"]),
     ("backdate_entry_view.py", "BackdateEntryView",
      ["_build_ui", "eventFilter", "_advance", "_add_line", "_render_cart", "_on_cell",

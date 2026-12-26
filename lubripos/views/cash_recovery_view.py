@@ -458,11 +458,9 @@ class RecoveryHistoryPanel(QWidget):
             out = r["_kind"] == "payout"
             rows.append({
                 "date": r.get("date") or "",
-                "type": "Payout" if out else "Recovery",
                 "customer": r.get("customer") or "",
                 "in": None if out else (r.get("amount") or 0),
                 "out": (r.get("amount") or 0) if out else None,
-                "method": r.get("method") or "",
                 "account": r.get("account") or "",
                 "notes": r.get("notes") or "",
             })
@@ -474,11 +472,8 @@ class RecoveryHistoryPanel(QWidget):
                          + (f"  \u00b7  Customer: {term}" if term else "")),
             "orientation": "portrait",
             "columns": [{"key": "date", "label": "Date"},
-                        {"key": "type", "label": "Type"},
                         {"key": "customer", "label": "Customer"},
                         money("in", "In"), money("out", "Out"),
-                        {"key": "method", "label": "Method"},
-                        {"key": "account", "label": "Account"},
                         {"key": "notes", "label": "Note"}],
             "rows": rows,
             "summary": [{"label": "Recovered (in)", "value": rec_total, "money": True},

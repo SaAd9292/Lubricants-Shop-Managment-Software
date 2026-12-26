@@ -65,13 +65,17 @@ class SupplierService:
         *,
         search: str = "",
         only_active: bool = True,
+        inactive_only: bool = False,
         sort_by: str = "name",
         sort_dir: str = "asc",
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
         clauses, params = [], []
-        if only_active:
+        if inactive_only:
+            # ONLY deactivated suppliers (the "Show inactive" tick).
+            clauses.append("s.is_active = 0")
+        elif only_active:
             # Active suppliers, PLUS any deactivated supplier we still owe (or who
             # still owes us) — a non-zero balance. Deactivating a supplier must
             # never drop their debt out of the list or the payables total; they

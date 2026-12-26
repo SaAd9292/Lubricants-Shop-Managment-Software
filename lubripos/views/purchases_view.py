@@ -5,21 +5,20 @@ from html import escape
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDateEdit, QDialog,
-    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog,
+    QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from ..app_context import AppContext
-from ..core import money
 from ..core.session import current_session
 from ..ui.widgets import DataTable
 from ..controllers.purchase_controller import PurchaseController
 from .new_purchase_dialog import NewPurchaseDialog
 from .purchase_return_dialog import PurchaseReturnDialog
 from .security_prompt import require_admin_password
-from .list_common import PagedListMixin, open_as_pdf, select_record, selected_row_id
+from .list_common import PagedListMixin, open_as_pdf, selected_row_id
 
 COLUMNS = ["Date", "Supplier", "Lines", "Total Qty", "Total", "Invoice #"]
 
@@ -354,122 +353,6 @@ class PurchaseDetailDialog(QDialog):
             return
         open_as_pdf(self, self._report(), self._ctx.company.get_company(),
                     f"purchase_{self._purchase['id']}")
-
-
-class PurchaseEditDialog(QDialog):
-    """Edit a purchase's header: supplier, date, bill no, note, amount paid.
-    Line items aren't editable here (they moved stock) — delete + re-enter for
-    those."""
-
-    def __init__(self, controller: PurchaseController, data: dict) -> None:
-        super().__init__()
-        self.controller = controller
-        self._updating = True
-        self._total_minor = int(data.get("total_minor") or 0)
-        # line subtotal (net of per-line discounts) is the base the bill
-        # discount/tax adjust: subtotal = total + discount - tax
-        self._subtotal_minor = (self._total_minor
-                                + int(data.get("discount_minor") or 0)
-                                - int(data.get("tax_minor") or 0))
-        self.setWindowTitle("Edit purchase")
-        self.setMinimumWidth(420)
-        form = QFormLayout(self)
-
-        sym, self._mu = controller.currency()
-        self._sym = sym
-        self._decimals = max(0, len(str(self._mu or 100)) - 1)
-        form.addRow("Subtotal", QLabel(controller.fmt(self._subtotal_minor)))
-
-        self.bill_disc = QDoubleSpinBox()
-        self.bill_disc.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.bill_disc.setDecimals(self._decimals)
-        self.bill_disc.setRange(0, self._subtotal_minor / (self._mu or 100))
-        self.bill_disc.setPrefix(f"{sym} ")
-        self.bill_disc.setValue((data.get("discount_minor") or 0) / (self._mu or 100))
-        self.bill_disc.valueChanged.connect(self._recompute)
-        form.addRow("Bill discount", self.bill_disc)
-
-        self.adv_tax = QDoubleSpinBox()
-        self.adv_tax.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.adv_tax.setDecimals(self._decimals)
-        self.adv_tax.setRange(0, 1_000_000_000)
-        self.adv_tax.setPrefix(f"{sym} ")
-        self.adv_tax.setToolTip("Advance / withholding tax — actual amount, added to the bill.")
-        self.adv_tax.setValue((data.get("tax_minor") or 0) / (self._mu or 100))
-        self.adv_tax.valueChanged.connect(self._recompute)
-        form.addRow("Advance tax", self.adv_tax)
-
-        self.total_lbl = QLabel(controller.fmt(self._total_minor))
-        self.total_lbl.setStyleSheet("font-weight: 700;")
-        form.addRow("Total", self.total_lbl)
-
-        self.supplier = QComboBox()
-        self.supplier.addItem("(no supplier)", None)
-        try:
-            sups = controller.active_suppliers()
-        except Exception:
-            sups = []
-        for s in sups:
-            self.supplier.addItem(s["name"], s["id"])
-        select_record(self.supplier, data.get("supplier_id"),
-                      data.get("supplier_name") or "")
-        form.addRow("Supplier", self.supplier)
-
-        self.date = QDateEdit()
-        self.date.setCalendarPopup(True)
-        self.date.setDisplayFormat("dd MMM yyyy")
-        self.date.setMaximumDate(QDate.currentDate())
-        qd = QDate.fromString((data.get("purchase_date") or "")[:10], "yyyy-MM-dd")
-        self.date.setDate(qd if qd.isValid() else QDate.currentDate())
-        form.addRow("Date", self.date)
-
-        self.invoice = QLineEdit(data.get("supplier_invoice_no") or "")
-        self.invoice.setPlaceholderText("Supplier's bill / invoice no")
-        form.addRow("Bill no", self.invoice)
-
-        self.paid = QDoubleSpinBox()
-        self.paid.setMaximum(self._total_minor / (self._mu or 100))
-        self.paid.setDecimals(2)
-        self.paid.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.paid.setPrefix(f"{sym} ")
-        self.paid.setValue((data.get("amount_paid_minor") or 0) / (self._mu or 100))
-        self.paid.setToolTip("How much has been paid to the supplier. Less than "
-                             "the total leaves a balance owed (needs a supplier).")
-        form.addRow("Amount paid", self.paid)
-
-        self.notes = QLineEdit(data.get("notes") or "")
-        form.addRow("Note", self.notes)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-        self._updating = False
-
-    def _recompute(self) -> None:
-        """Recompute the total as subtotal − bill discount + advance tax and keep
-        the amount-paid cap in step (it can never exceed the total)."""
-        if self._updating:
-            return
-        mu = self._mu or 100
-        disc = money.to_minor(self.bill_disc.value(), mu)
-        tax = money.to_minor(self.adv_tax.value(), mu)
-        self._total_minor = self._subtotal_minor - disc + tax
-        self.total_lbl.setText(self.controller.fmt(self._total_minor))
-        # if the paid amount now exceeds the total, pull it down to the total
-        cap = self._total_minor / mu
-        if self.paid.value() > cap:
-            self.paid.setValue(cap)
-        self.paid.setMaximum(cap)
-
-    def values(self) -> dict:
-        return {"supplier_id": self.supplier.currentData(),
-                "date": self.date.date().toString("yyyy-MM-dd"),
-                "invoice_no": self.invoice.text().strip(),
-                "amount_paid": self.paid.value(),
-                "discount": self.bill_disc.value(),
-                "tax": self.adv_tax.value(),
-                "notes": self.notes.text().strip()}
 
 
 class SupplierReturnsDialog(QDialog):

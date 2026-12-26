@@ -209,7 +209,7 @@ class SaleController(BaseController):
     def create_return(self, sale_id, lines, notes="", return_date=None,
                       method=None, credit_customer_id=None):
         """lines: [{sale_item_id, qty}]. method = how the refund is paid
-        (Cash / Bank / EasyPaisa / JazzCash). credit_customer_id instead credits
+        (Cash). credit_customer_id instead credits
         the refund to that customer's ledger (no cash). Returns (ok, msg, data)."""
         return self._guarded(
             lambda uid: self.sales.create_return(

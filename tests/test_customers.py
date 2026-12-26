@@ -272,6 +272,17 @@ def main() -> int:
     check(hcid not in actives,
           "once settled, the deactivated customer drops off the active list")
 
+    print("\n[show-inactive] the Show-inactive view lists ONLY deactivated customers")
+    # hcid is now deactivated + settled. Add a fresh ACTIVE customer and confirm
+    # the inactive-only view shows the deactivated one but not the active one.
+    _a = cs.create({"name": "Still Active"}); act = _a["id"] if isinstance(_a, dict) else _a
+    inact_rows = cs.list_customers(only_active=False, inactive_only=True, limit=100000)["rows"]
+    inact_ids = [r["id"] for r in inact_rows]
+    check(hcid in inact_ids, "deactivated customer appears under Show inactive")
+    check(act not in inact_ids, "an active customer does NOT appear under Show inactive")
+    check(all(r["is_active"] == 0 for r in inact_rows),
+          "every row in the Show-inactive view is inactive")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

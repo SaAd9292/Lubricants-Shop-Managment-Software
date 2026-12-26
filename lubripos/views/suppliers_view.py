@@ -101,15 +101,13 @@ class SuppliersView(PagedListMixin, QWidget):
         edit_btn = QPushButton("Edit")
         edit_btn.setObjectName("Secondary")
         edit_btn.clicked.connect(self._edit_selected)
-        self.del_btn = QPushButton("Remove")
+        self.del_btn = QPushButton("Deactivate")
         self.del_btn.setObjectName("Secondary")
+        self.del_btn.setToolTip("Deactivate the selected supplier (their records "
+                                "are kept; reactivate later from Show inactive)")
         self.del_btn.clicked.connect(self._delete_selected)
-        self.purge_btn = QPushButton("Delete")
-        self.purge_btn.setObjectName("Secondary")
-        self.purge_btn.clicked.connect(self._delete_permanent)
         footer.addWidget(edit_btn)
         footer.addWidget(self.del_btn)
-        footer.addWidget(self.purge_btn)
         footer.addStretch(1)
         self._add_pager(footer)
         root.addLayout(footer)
@@ -119,6 +117,7 @@ class SuppliersView(PagedListMixin, QWidget):
         result = self.controller.list(
             search=self.search.text(),
             only_active=not self.f_inactive.isChecked(),
+            inactive_only=self.f_inactive.isChecked(),
             sort_by=self._sort_by,
             sort_dir=self._sort_dir,
             limit=self.page_size,
@@ -127,6 +126,10 @@ class SuppliersView(PagedListMixin, QWidget):
         self._total = result["total"]
         self._populate(result["rows"])
         self._update_pagination()
+        # Viewing inactive suppliers -> the primary action reactivates; viewing
+        # active ones -> it deactivates. ("Remove" is a deactivate, not the
+        # permanent Delete; a supplier with history can never be hard-deleted.)
+        self.del_btn.setText("Reactivate" if self.f_inactive.isChecked() else "Deactivate")
 
     def _populate(self, rows: list[dict]) -> None:
         self.table.setRowCount(len(rows))
@@ -156,6 +159,7 @@ class SuppliersView(PagedListMixin, QWidget):
         res = self.controller.list(
             search=self.search.text(),
             only_active=not self.f_inactive.isChecked(),
+            inactive_only=self.f_inactive.isChecked(),
             sort_by=self._sort_by, sort_dir=self._sort_dir,
             limit=100000, offset=0)
         suppliers = res["rows"]
@@ -212,8 +216,9 @@ class SuppliersView(PagedListMixin, QWidget):
             ok, msg, _ = self.controller.reactivate(sid)
         else:
             confirm = QMessageBox.question(
-                self, "Remove supplier",
-                "Remove this supplier? Purchase history is kept.",
+                self, "Deactivate supplier",
+                "Deactivate this supplier? Their records and balance are kept, "
+                "and you can reactivate them later from \u201cShow inactive\u201d.",
             )
             if confirm != QMessageBox.Yes:
                 return
@@ -222,37 +227,3 @@ class SuppliersView(PagedListMixin, QWidget):
             self._reload()
         else:
             QMessageBox.warning(self, "Action failed", msg)
-
-    def _delete_permanent(self) -> None:
-        sid = self._selected_id()
-        if sid is None:
-            QMessageBox.information(self, "Select a supplier", "Please select a row first.")
-            return
-        # A supplier with any financial history (purchases, payments, returns,
-        # adjustments or an opening balance) can't be permanently deleted — that
-        # would wipe their payments and change cash in hand. Don't even offer the
-        # delete confirmation; point the user at Remove (deactivate) instead. The
-        # service layer enforces the same rule as a backstop.
-        if self.controller.has_history(sid):
-            QMessageBox.information(
-                self, "Can't delete this supplier",
-                "This supplier has transaction history (purchases, payments, "
-                "returns or an opening balance), so they can't be permanently "
-                "deleted — that would erase their payments and change your cash "
-                "in hand.\n\nUse \u201cRemove\u201d to deactivate them instead. "
-                "Their records are kept, and you can reactivate them later.")
-            return
-        pc = self.table.item(self.table.currentRow(), 0).data(Qt.UserRole + 2) or 0
-        warn = (f"\n\n{pc} purchase(s) reference this supplier. Those records are kept "
-                f"but will show no supplier.") if pc else ""
-        confirm = QMessageBox.warning(
-            self, "Delete permanently",
-            f"Permanently delete this supplier?{warn}\n\nThis cannot be undone.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if confirm != QMessageBox.Yes:
-            return
-        ok, msg, _ = self.controller.hard_delete(sid)
-        if ok:
-            self._reload()
-        else:
-            QMessageBox.warning(self, "Could not delete", msg)

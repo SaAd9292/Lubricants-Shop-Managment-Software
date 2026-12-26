@@ -12,7 +12,7 @@
 ; ============================================================
 
 #define AppName       "Penguix"
-#define AppVersion    "3.0.1"
+#define AppVersion    "3.0.2"
 #define AppPublisher  "Penguin Inc"
 #define AppExeName    "Penguix.exe"
 
