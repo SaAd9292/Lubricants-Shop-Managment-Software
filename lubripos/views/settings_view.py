@@ -1,7 +1,7 @@
 """Company & Tax settings page — the white-label control center.
 
-Organised as a tabbed screen: Shop, Currency & Invoice, Display, Tax, Payment
-Accounts, Updates, and Danger Zone. Editing shop_name here changes the app
+Organised as a tabbed screen: Shop, Currency & Invoice, Display, Tax, Cash Drawer,
+Expense Categories, Updates, and Danger Zone. Editing shop_name here changes the app
 title, login screen, and every invoice automatically. Admin-only.
 
 The Danger Zone tab flushes all shop data (products, suppliers, purchases, sales,

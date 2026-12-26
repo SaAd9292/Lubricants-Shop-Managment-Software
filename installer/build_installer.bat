@@ -45,7 +45,7 @@ exit /b 1
 :ok
 echo.
 echo  ============================================
-echo   SUCCESS:  installer\output\Penguix-Setup-<version>.exe
+echo   SUCCESS:  installer\output\Penguix-Setup-^<version^>.exe
 echo   Give THIS file to a shop to install Penguix.
 echo  ============================================
 echo.

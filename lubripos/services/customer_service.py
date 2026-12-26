@@ -152,10 +152,20 @@ class CustomerService:
 
     # -- reads --------------------------------------------------------
     @staticmethod
-    def _list_filter(search: str, only_active: bool) -> tuple[str, list[str]]:
-        """The WHERE behind the customer list AND its totals (must be the same)."""
+    def _list_filter(search: str, only_active: bool,
+                     inactive_only: bool = False) -> tuple[str, list[str]]:
+        """The WHERE behind the customer list AND its totals (must be the same).
+
+        Three views:
+          * inactive_only -> ONLY deactivated customers (the "Show inactive" tick).
+          * only_active   -> active customers, PLUS any deactivated customer who
+                             still carries a non-zero balance (see below).
+          * neither       -> everyone (active + inactive).
+        """
         clauses, params = [], []
-        if only_active:
+        if inactive_only:
+            clauses.append("c.is_active = 0")
+        elif only_active:
             # Active customers, PLUS any deactivated customer who still carries a
             # non-zero balance. Deactivating a customer must never hide a debt or
             # silently change the "owed by customers" total (a deactivated party
@@ -172,9 +182,10 @@ class CustomerService:
         return where_sql(clauses), params
 
     def list_customers(self, *, search: str = "", only_active: bool = True,
+                       inactive_only: bool = False,
                        sort_by: str = "name", sort_dir: str = "asc",
                        limit: int = 25, offset: int = 0) -> dict[str, Any]:
-        where, params = self._list_filter(search, only_active)
+        where, params = self._list_filter(search, only_active, inactive_only)
         sort_expr = _SORT_COLUMNS.get(sort_by, "c.name COLLATE NOCASE")
         direction = "DESC" if str(sort_dir).lower() == "desc" else "ASC"
 
@@ -192,11 +203,12 @@ class CustomerService:
             (*params, int(limit), int(offset)))
         return {"rows": [dict(r) for r in rows], "total": total}
 
-    def list_totals(self, *, search: str = "", only_active: bool = True) -> dict[str, Any]:
+    def list_totals(self, *, search: str = "", only_active: bool = True,
+                    inactive_only: bool = False) -> dict[str, Any]:
         """Grand totals across the WHOLE filtered set (not one page): count,
         lifetime spend, money customers owe the shop (receivable) and money the
         shop owes customers (credit). Matches the printed report's summary."""
-        where, params = self._list_filter(search, only_active)
+        where, params = self._list_filter(search, only_active, inactive_only)
         bal = _balance_owed_sql("c.opening_debt_minor", "c.id")
         spent = ("COALESCE((SELECT SUM(grand_total_minor) FROM sales "
                  "WHERE customer_id = c.id AND status='completed'),0)")

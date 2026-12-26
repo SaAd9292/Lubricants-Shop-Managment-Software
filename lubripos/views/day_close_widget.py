@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
 
 from ..ui.widgets import DataTable, FlowLayout
 
-# payment channels always shown (even at zero) so the owner can eyeball the
-# cash-vs-digital split at a glance
+# Cash is always shown; legacy digital channels appear only when non-zero so
+# historical bank/wallet days still reconcile (the shop is cash-only now)
 _METHODS = ["Cash", "Bank", "EasyPaisa", "JazzCash"]
 
 _ACCENT = "#2563eb"
@@ -112,7 +112,7 @@ class DayCloseWidget(QWidget):
 
         pays = report.get("payments", {})
         self._fill_cards(self.pay_row,
-                         [(m, fmt(pays.get(m, 0)), None) for m in _METHODS])
+                         [(m, fmt(pays.get(m, 0)), None) for m in _METHODS if m == "Cash" or pays.get(m)])
 
         # Render EVERY section the report provides. Sales-type sections take the
         # wide left column; everything else stacks on the right. This never

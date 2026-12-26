@@ -347,6 +347,17 @@ def main() -> int:
     check(sid not in [r["id"] for r in sup_s.list_suppliers(only_active=True, limit=1000)["rows"]],
           "once settled, the deactivated supplier drops off the active Suppliers list")
 
+    print("\n[show-inactive] the Show-inactive view lists ONLY deactivated suppliers")
+    # `sid` is deactivated + settled. Add a fresh active supplier and confirm the
+    # inactive-only view shows the deactivated one but not the active one.
+    act_sup = sup_s.create({"name": "Still Active Supplier"})
+    inact_rows = sup_s.list_suppliers(only_active=False, inactive_only=True, limit=9999)["rows"]
+    inact_ids = [r["id"] for r in inact_rows]
+    check(sid in inact_ids, "deactivated supplier appears under Show inactive")
+    check(act_sup not in inact_ids, "an active supplier does NOT appear under Show inactive")
+    check(all(r["is_active"] == 0 for r in inact_rows),
+          "every row in the Show-inactive view is inactive")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

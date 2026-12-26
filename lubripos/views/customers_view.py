@@ -117,8 +117,10 @@ class CustomersView(PagedListMixin, QWidget):
         edit_btn = QPushButton("Edit")
         edit_btn.setObjectName("Secondary")
         edit_btn.clicked.connect(self._edit_selected)
-        self.del_btn = QPushButton("Remove")
+        self.del_btn = QPushButton("Deactivate")
         self.del_btn.setObjectName("Secondary")
+        self.del_btn.setToolTip("Deactivate the selected customer (their records "
+                                "are kept; reactivate later from Show inactive)")
         self.del_btn.clicked.connect(self._delete_selected)
         debt_btn = QPushButton("Ledger")
         debt_btn.setObjectName("Secondary")
@@ -140,16 +142,22 @@ class CustomersView(PagedListMixin, QWidget):
     def _reload(self) -> None:
         res = self.controller.list(
             search=self.search.text(), only_active=not self.f_inactive.isChecked(),
+            inactive_only=self.f_inactive.isChecked(),
             sort_by=self._sort_by, sort_dir=self._sort_dir,
             limit=self.page_size, offset=self._page * self.page_size)
         self._total = res["total"]
         self._populate(res["rows"])
         self._update_pagination()
         self._update_totals()
+        # When viewing inactive customers the primary action reactivates; when
+        # viewing active ones it deactivates ("Remove" is a deactivate, not a
+        # permanent delete — customers with history can never be hard-deleted).
+        self.del_btn.setText("Reactivate" if self.f_inactive.isChecked() else "Deactivate")
 
     def _update_totals(self) -> None:
         t = self.controller.list_totals(
-            search=self.search.text(), only_active=not self.f_inactive.isChecked())
+            search=self.search.text(), only_active=not self.f_inactive.isChecked(),
+            inactive_only=self.f_inactive.isChecked())
         fmt = self.controller.fmt
         recv = int(t.get("receivable", 0) or 0)
         credit = int(t.get("credit", 0) or 0)
@@ -196,6 +204,7 @@ class CustomersView(PagedListMixin, QWidget):
         res = self.controller.list(
             search=self.search.text(),
             only_active=not self.f_inactive.isChecked(),
+            inactive_only=self.f_inactive.isChecked(),
             limit=1_000_000, offset=0)
         customers = res["rows"]
         if not customers:
@@ -304,8 +313,10 @@ class CustomersView(PagedListMixin, QWidget):
         if self.f_inactive.isChecked():
             ok, msg, _ = self.controller.reactivate(cid)
         else:
-            if QMessageBox.question(self, "Remove customer",
-                                    "Remove this customer? Their past sales are kept."
+            if QMessageBox.question(self, "Deactivate customer",
+                                    "Deactivate this customer? Their records and "
+                                    "balance are kept, and you can reactivate them "
+                                    "later from \u201cShow inactive\u201d."
                                     ) != QMessageBox.Yes:
                 return
             ok, msg, _ = self.controller.remove(cid)

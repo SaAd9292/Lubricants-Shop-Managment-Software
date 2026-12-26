@@ -164,7 +164,7 @@ class ReturnsView(QWidget):
                              ("Credit to customer account", "Ledger")):
             self.refund_method.addItem(label, value)
         self.refund_method.setToolTip("How the refund is paid: cash out of the "
-                                      "till, a wallet/bank transfer, or credited to "
+                                      "till, or credited to "
                                       "the customer's account (needs a customer on the bill)")
         footer.addWidget(self.refund_method)
         footer.addStretch(1)
