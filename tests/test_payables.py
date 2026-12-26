@@ -310,6 +310,43 @@ def main() -> int:
     check(win["closing_balance"] == 45000 and win["balance"] == 45000,
           "window closing + all-time balance = 45000 after historical +5000")
 
+    print("\n[delete-guard] a supplier with history cannot be deleted, only deactivated")
+    # A permanent delete cascades supplier_payments/supplier_adjustments (real
+    # cash movements), changing cash in hand. Only a supplier with NO history may
+    # be hard-deleted; anyone with history must be deactivated instead.
+    empty_sup = sup_s.create({"name": "Deletable Supplier"})
+    check(sup_s.has_history(empty_sup) is False, "brand-new supplier has no history")
+    sup_s.delete(empty_sup)
+    check(ctx.db.query_one("SELECT 1 FROM suppliers WHERE id=?", (empty_sup,)) is None,
+          "a supplier with no history can be permanently deleted")
+    check(sup_s.has_history(sid) is True, "a supplier with purchases has history")
+    try:
+        sup_s.delete(sid); check(False, "deleting a supplier with history should raise")
+    except ValidationError:
+        check(True, "delete blocked for a supplier with history")
+    check(ctx.db.query_one("SELECT 1 FROM suppliers WHERE id=?", (sid,)) is not None,
+          "the supplier (and their records) survive the blocked delete")
+    ob_sup = sup_s.create({"name": "Opening Sup", "opening_debt_minor": 3000})
+    check(sup_s.has_history(ob_sup) is True, "a non-zero opening balance counts as history")
+
+    print("\n[deactivate] a deactivated supplier we still owe stays in Payables + its total")
+    sid_bal = _bal(pay, sid)["balance"]
+    check(sid_bal > 0, "the supplier still has an outstanding balance to test with")
+    before = pay.list_payables()["total_balance"]
+    sup_s.set_active(sid, False)
+    after = pay.list_payables()["total_balance"]
+    check(after == before,
+          "deactivating an owed supplier does NOT change the payables total")
+    check(sid in [r["id"] for r in pay.list_payables()["rows"]],
+          "a deactivated supplier with a balance still shows in Payables")
+    check(sid in [r["id"] for r in sup_s.list_suppliers(only_active=True, limit=1000)["rows"]],
+          "a deactivated supplier with a balance still shows in the active Suppliers list")
+    pay.record_payment(sid, sid_bal, method="Cash")  # settle what we owe
+    check(sid not in [r["id"] for r in pay.list_payables()["rows"]],
+          "once settled, the deactivated supplier drops off Payables")
+    check(sid not in [r["id"] for r in sup_s.list_suppliers(only_active=True, limit=1000)["rows"]],
+          "once settled, the deactivated supplier drops off the active Suppliers list")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1

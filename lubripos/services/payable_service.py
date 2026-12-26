@@ -45,7 +45,12 @@ class PayableService:
                       search: str = "") -> dict[str, Any]:
         """One row per active supplier with purchased / paid / balance totals.
         Sorted by balance owed (largest first)."""
-        clauses = ["s.is_active = 1"]
+        # Active suppliers, PLUS any deactivated supplier with a non-zero balance:
+        # deactivating a supplier we still owe must NOT drop their debt out of the
+        # Payables list or its total. Uses the single-source balance SQL so this
+        # matches the Suppliers list and the ledger. They fall off only once the
+        # balance reaches zero.
+        clauses = [f"(s.is_active = 1 OR {supplier_balance_sql('s.opening_debt_minor', 's.id')} <> 0)"]
         params: list[Any] = []
         if search:
             clauses.append("s.name LIKE ?")

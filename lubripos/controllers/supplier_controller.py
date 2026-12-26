@@ -22,6 +22,13 @@ class SupplierController(BaseController):
     def get(self, supplier_id: int) -> dict[str, Any]:
         return self.suppliers.get(supplier_id)
 
+    def has_history(self, supplier_id: int) -> bool:
+        """True if the supplier has financial history (purchases, payments,
+        returns, adjustments or an opening balance). Such a supplier can only be
+        deactivated, never permanently deleted — the screen uses this to offer
+        the right action. The service-layer delete() enforces the same rule."""
+        return self.suppliers.has_history(supplier_id)
+
     # writes
     def save(self, form: dict[str, Any], supplier_id: int | None = None):
         # opening balance is entered in rupees -> convert to integer minor units
