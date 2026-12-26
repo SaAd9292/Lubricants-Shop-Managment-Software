@@ -228,6 +228,20 @@ class SuppliersView(PagedListMixin, QWidget):
         if sid is None:
             QMessageBox.information(self, "Select a supplier", "Please select a row first.")
             return
+        # A supplier with any financial history (purchases, payments, returns,
+        # adjustments or an opening balance) can't be permanently deleted — that
+        # would wipe their payments and change cash in hand. Don't even offer the
+        # delete confirmation; point the user at Remove (deactivate) instead. The
+        # service layer enforces the same rule as a backstop.
+        if self.controller.has_history(sid):
+            QMessageBox.information(
+                self, "Can't delete this supplier",
+                "This supplier has transaction history (purchases, payments, "
+                "returns or an opening balance), so they can't be permanently "
+                "deleted — that would erase their payments and change your cash "
+                "in hand.\n\nUse \u201cRemove\u201d to deactivate them instead. "
+                "Their records are kept, and you can reactivate them later.")
+            return
         pc = self.table.item(self.table.currentRow(), 0).data(Qt.UserRole + 2) or 0
         warn = (f"\n\n{pc} purchase(s) reference this supplier. Those records are kept "
                 f"but will show no supplier.") if pc else ""

@@ -38,6 +38,12 @@ class CustomerController(BaseController):
     def balance_owed(self, customer_id: int) -> int:
         return self.customers.balance_owed(customer_id)
 
+    def has_history(self, customer_id: int) -> bool:
+        """True if the customer has financial history (sales, payments, payouts
+        or an opening balance). Such a customer can only be deactivated, never
+        permanently deleted; the service-layer delete() enforces the same rule."""
+        return self.customers.has_history(customer_id)
+
     def ledger(self, customer_id: int, *, date_from: str | None = None,
                date_to: str | None = None) -> dict[str, Any]:
         return self.customers.debt_ledger(

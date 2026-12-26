@@ -156,7 +156,15 @@ class CustomerService:
         """The WHERE behind the customer list AND its totals (must be the same)."""
         clauses, params = [], []
         if only_active:
-            clauses.append("c.is_active = 1")
+            # Active customers, PLUS any deactivated customer who still carries a
+            # non-zero balance. Deactivating a customer must never hide a debt or
+            # silently change the "owed by customers" total (a deactivated party
+            # was previously dropped from both the list and its totals). A
+            # deactivated customer falls off the active view only once their
+            # balance is settled to zero. Uses the single-source balance SQL so
+            # the list and its totals stay in agreement.
+            bal = _balance_owed_sql("c.opening_debt_minor", "c.id")
+            clauses.append(f"(c.is_active = 1 OR {bal} <> 0)")
         if search:
             like = f"%{search.strip()}%"
             clauses.append("(c.name LIKE ? OR c.phone LIKE ?)")
@@ -635,11 +643,43 @@ class CustomerService:
                           user_id=user_id, entity_type="customer",
                           entity_id=customer_id, details={"is_active": bool(active)})
 
+    def has_history(self, customer_id: int) -> bool:
+        """True if the customer has ANY financial history that a permanent delete
+        would damage. 'History' = a non-zero opening balance, or any sale,
+        repayment / return credit (customer_payments) or payout
+        (customer_payouts).
+
+        This matters because several of those child tables are FK
+        ON DELETE CASCADE (customer_payments, customer_payouts): deleting such a
+        customer would silently wipe real cash movements and change the shop's
+        cash-in-hand and balances. Sale rows themselves are ON DELETE SET NULL
+        (kept, unnamed), but a customer with sales still counts as history. Such
+        a customer must be deactivated (set_active False), never deleted.
+        """
+        row = self.db.query_one(
+            "SELECT 1 AS hit FROM customers WHERE id = ? AND ("
+            "  COALESCE(opening_debt_minor, 0) <> 0"
+            "  OR EXISTS (SELECT 1 FROM sales            WHERE customer_id = customers.id)"
+            "  OR EXISTS (SELECT 1 FROM customer_payments WHERE customer_id = customers.id)"
+            "  OR EXISTS (SELECT 1 FROM customer_payouts  WHERE customer_id = customers.id)"
+            ")",
+            (customer_id,))
+        return row is not None
+
     def delete(self, customer_id: int, *, user_id: int | None = None) -> None:
-        """Permanent delete. Past sales keep their customer_name snapshot; the
-        customer_id link is set to NULL (FK ON DELETE SET NULL)."""
+        """Permanently delete a customer. ONLY allowed for a customer with no
+        financial history (see has_history): a customer with sales, payments or
+        an opening balance must be deactivated instead, so their records and the
+        cash/balance totals are preserved. Past sales keep their customer_name
+        snapshot; the customer_id link is set to NULL (FK ON DELETE SET NULL)."""
         self.get(customer_id)
+        if self.has_history(customer_id):
+            raise ValidationError(
+                "This customer has transaction history (sales, payments or an "
+                "opening balance) and cannot be deleted, because deleting them "
+                "would erase their payments and change your cash in hand. "
+                "Deactivate (Remove) them instead — their records are kept.")
         self.db.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
         self.audit.record(action="DELETE", user_id=user_id, entity_type="customer",
                           entity_id=customer_id)
-        log.info("Permanently deleted customer id=%s", customer_id)
+        log.info("Permanently deleted customer id=%s (no history)", customer_id)

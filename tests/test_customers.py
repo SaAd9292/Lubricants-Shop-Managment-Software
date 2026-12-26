@@ -230,6 +230,48 @@ def main() -> int:
     check(cs.list_totals(search="Mismatch Cust")["receivable"] == truth,
           "list_totals receivable includes payouts")
 
+    print("\n[delete-guard] a customer with history cannot be deleted, only deactivated")
+    # A permanent delete cascades customer_payments/customer_payouts (real cash
+    # movements), changing cash in hand. So only a customer with NO history may
+    # be hard-deleted; anyone with history must be deactivated instead.
+    empty = cs.create({"name": "Deletable Empty"})
+    empty_id = empty["id"] if isinstance(empty, dict) else empty
+    check(cs.has_history(empty_id) is False, "brand-new customer has no history")
+    cs.delete(empty_id)
+    check(ctx.db.query_one("SELECT 1 FROM customers WHERE id=?", (empty_id,)) is None,
+          "a customer with no history can be permanently deleted")
+    hc = cs.create({"name": "Has History"})
+    hcid = hc["id"] if isinstance(hc, dict) else hc
+    ss.create_sale(items=[{"product_id": pa, "qty": 1}], cashier_id=1,
+                   cashier_name="Cashier", payment_method="Debt",
+                   customer_id=hcid, customer_name="Has History")
+    check(cs.has_history(hcid) is True, "a customer with a sale has history")
+    try:
+        cs.delete(hcid); check(False, "deleting a customer with history should raise")
+    except ValidationError:
+        check(True, "delete blocked for a customer with history")
+    check(ctx.db.query_one("SELECT 1 FROM customers WHERE id=?", (hcid,)) is not None,
+          "the customer (and their records) survive the blocked delete")
+    ob = cs.create({"name": "Opening Only", "opening_debt_minor": 5000})
+    obid = ob["id"] if isinstance(ob, dict) else ob
+    check(cs.has_history(obid) is True, "a non-zero opening balance counts as history")
+
+    print("\n[deactivate] a deactivated customer with a balance stays visible + in totals")
+    # hcid owes 10000. Deactivating must NOT hide the debt or change the total.
+    before = cs.list_totals()["receivable"]
+    cs.set_active(hcid, False)
+    after = cs.list_totals()["receivable"]
+    check(after == before,
+          "deactivating an owing customer does NOT change the receivable total")
+    actives = [r["id"] for r in cs.list_customers(only_active=True, limit=100000)["rows"]]
+    check(hcid in actives,
+          "a deactivated customer with a balance still shows in the active list")
+    cs.record_payment(hcid, 10000, method="Cash")  # settle the debt
+    check(cs.balance_owed(hcid) == 0, "balance settled to zero")
+    actives = [r["id"] for r in cs.list_customers(only_active=True, limit=100000)["rows"]]
+    check(hcid not in actives,
+          "once settled, the deactivated customer drops off the active list")
+
     ctx.shutdown()
     n = sum(_r); print(f"\n==== {n}/{len(_r)} checks passed ====")
     return 0 if n == len(_r) else 1
