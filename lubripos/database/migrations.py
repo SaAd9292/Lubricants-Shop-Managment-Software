@@ -14,7 +14,7 @@ from .connection import Database
 
 log = get_logger(__name__)
 
-CURRENT_VERSION = 37
+CURRENT_VERSION = 38
 
 
 def run_migrations(db: Database) -> None:
@@ -52,6 +52,7 @@ def run_migrations(db: Database) -> None:
     _migration_35_money_transfers(db)
     _migration_36_supplier_adjustments(db)
     _migration_37_opening_stock(db)
+    _migration_38_pre_migration_backup_type(db)
     db.execute(
         "INSERT INTO app_meta (key, value) VALUES ('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -576,6 +577,41 @@ def _migration_37_opening_stock(db: Database) -> None:
             conn.execute("UPDATE products SET opening_stock_qty = ? WHERE id = ?",
                          (opening, pid))
     log.info("Migration: added products.opening_stock_qty and backfilled openings")
+
+
+def _migration_38_pre_migration_backup_type(db: Database) -> None:
+    """v38: allow backup_type 'pre_migration' (one-time safety snapshot taken
+    before schema migrations run on an upgrade; see
+    BackupService.maybe_backup_before_migration).
+
+    Same rebuild pattern as migration 3. Idempotent: skips if the value is
+    already allowed. On the VERY FIRST upgrade into this version the snapshot
+    itself is taken before this migration runs, so that first row is kept on
+    disk only; from the next upgrade on it records in the registry too.
+    """
+    row = db.query_one(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='backups'")
+    if not row or "pre_migration" in (row["sql"] or ""):
+        return
+    conn = db.connect()
+    conn.executescript(
+        """
+        CREATE TABLE backups_new (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path       TEXT    NOT NULL,
+            file_size_bytes INTEGER,
+            backup_type     TEXT    NOT NULL DEFAULT 'manual'
+                                CHECK (backup_type IN ('auto','manual','pre_restore','pre_migration')),
+            created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now'))
+        );
+        INSERT INTO backups_new (id, file_path, file_size_bytes, backup_type, created_by, created_at)
+            SELECT id, file_path, file_size_bytes, backup_type, created_by, created_at FROM backups;
+        DROP TABLE backups;
+        ALTER TABLE backups_new RENAME TO backups;
+        """
+    )
+    log.info("Migration: relaxed backups.backup_type to allow 'pre_migration'")
 
 
 def _migration_35_money_transfers(db: Database) -> None:

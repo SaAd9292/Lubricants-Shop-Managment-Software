@@ -87,6 +87,39 @@ def main() -> int:
     n_auto = ctx.db.query_one("SELECT COUNT(*) n FROM backups WHERE backup_type='auto'")["n"]
     check(n_auto == 14, f"auto backups pruned to 14 (got {n_auto})")
 
+    print("\n[pre-migration] one-time safety backup on upgrade")
+    from lubripos.database.migrations import CURRENT_VERSION
+    root2 = Path(tempfile.mkdtemp()) / "shop"
+    cfg2 = Config(data_root=root2); cfg2.ensure_dirs()
+
+    ctx_a = AppContext(config=cfg2)          # fresh install
+    bdir = Path(ctx_a.backup.get_backup_dir())
+    premig = lambda: sorted(bdir.glob("lubripos_pre_migration_*.db"))
+    check(len(premig()) == 0, "fresh install takes NO pre-migration backup")
+    check(ctx_a.backup.maybe_backup_before_migration() is None,
+          "up-to-date DB takes NO pre-migration backup")
+    # simulate a DB left behind by an older release, then reopen the app
+    ctx_a.db.execute("UPDATE app_meta SET value=? WHERE key='schema_version'",
+                     (str(CURRENT_VERSION - 1),))
+    ctx_a.shutdown()
+
+    ctx_b = AppContext(config=cfg2)          # startup now sees an upgrade pending
+    files = premig()
+    check(len(files) == 1, f"pre-migration snapshot written on upgrade (got {len(files)})")
+    if files:
+        snap = sqlite3.connect(str(files[0]))
+        tbls = {r[0] for r in snap.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        snap.close()
+        check({"products", "sales", "users"}.issubset(tbls),
+              "snapshot is a complete, openable database")
+    rows = [b for b in ctx_b.backup.list_backups() if b["backup_type"] == "pre_migration"]
+    check(len(rows) == 1, "pre-migration backup recorded in the registry")
+    check(ctx_b.backup.maybe_backup_before_migration() is None,
+          "no second snapshot once the DB is current again")
+    check(len(premig()) == 1, "still exactly one pre-migration snapshot")
+    ctx_b.shutdown()
+
     ctx.shutdown()
     n = sum(_r)
     print(f"\n==== {n}/{len(_r)} checks passed ====")

@@ -96,6 +96,76 @@ class BackupService:
         log.info("Created %s backup -> %s (%d bytes)", backup_type, path, size)
         return str(path)
 
+    # -- pre-migration safety backup ---------------------------------
+    def maybe_backup_before_migration(self) -> str | None:
+        """Take a ONE-TIME consistent snapshot before schema migrations mutate
+        an existing database, so every upgrade has a rollback point.
+
+        Called at startup BEFORE `run_migrations`. Fires only when a populated
+        DB is actually behind the current schema (0 < stored < CURRENT_VERSION):
+        a brand-new install (no app_meta yet) or an already-current DB has
+        nothing at stake, so no snapshot is taken. Never raises — a backup
+        problem must not block a shop from opening; it is logged loudly instead.
+        """
+        from ..database.migrations import CURRENT_VERSION
+        try:
+            row = self.db.query_one(
+                "SELECT value FROM app_meta WHERE key='schema_version'")
+        except sqlite3.OperationalError:
+            return None  # no app_meta table -> first-ever launch, nothing to protect
+        if not row or row["value"] is None:
+            return None
+        try:
+            stored = int(row["value"])
+        except (TypeError, ValueError):
+            log.warning("Unreadable schema_version %r; skipping pre-migration backup",
+                        row["value"])
+            return None
+        if not 0 < stored < CURRENT_VERSION:
+            return None  # fresh or already up to date
+        try:
+            return self._backup_before_migration(stored, CURRENT_VERSION)
+        except Exception:
+            # A disk-full / permission failure must NOT brick startup. Migration
+            # 37+ is additive (never rewrites existing data), so proceeding is
+            # safe; the failure is logged so it can be investigated.
+            log.exception("Pre-migration safety backup FAILED (schema v%s->v%s); "
+                          "continuing startup without it", stored, CURRENT_VERSION)
+            return None
+
+    def _backup_before_migration(self, from_version: int, to_version: int) -> str:
+        """Write the snapshot (online backup API) and record it. The on-disk
+        snapshot is the guarantee; the registry row is best-effort because on
+        the first upgrade into this version the backups CHECK predates the
+        'pre_migration' type (relaxed by migration 38) — there the file is kept
+        and restorable, just not listed until the next upgrade."""
+        dest_dir = self.get_backup_dir()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = dest_dir / f"lubripos_pre_migration_v{from_version}_to_v{to_version}_{stamp}.db"
+
+        src = self.db.connect()
+        dst = sqlite3.connect(str(path))
+        try:
+            src.backup(dst)          # online backup API -> consistent snapshot
+        finally:
+            dst.close()
+        size = path.stat().st_size
+
+        try:
+            self.db.execute(
+                "INSERT INTO backups (file_path, file_size_bytes, backup_type, created_by) "
+                "VALUES (?,?,?,?)", (str(path), size, "pre_migration", None))
+            self.ctx.audit.record(
+                action="BACKUP", entity_type="backup",
+                details={"path": str(path), "type": "pre_migration",
+                         "from_version": from_version, "to_version": to_version})
+        except sqlite3.IntegrityError:
+            log.warning("Pre-migration snapshot kept on disk only (backups CHECK "
+                        "predates 'pre_migration'): %s", path)
+        log.warning("Pre-migration safety backup schema v%s->v%s -> %s (%d bytes)",
+                    from_version, to_version, path, size)
+        return str(path)
+
     def list_backups(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = self.db.query(
             "SELECT b.*, u.username AS created_by_name FROM backups b "

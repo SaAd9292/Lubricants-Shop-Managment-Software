@@ -429,7 +429,7 @@ CREATE TABLE IF NOT EXISTS backups (
     file_path       TEXT    NOT NULL,
     file_size_bytes INTEGER,
     backup_type     TEXT    NOT NULL DEFAULT 'manual'
-                        CHECK (backup_type IN ('auto','manual','pre_restore')),
+                        CHECK (backup_type IN ('auto','manual','pre_restore','pre_migration')),
     created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now'))
 );

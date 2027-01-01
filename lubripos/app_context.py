@@ -25,13 +25,20 @@ class AppContext:
         setup_logging(self.config.logs_dir)
 
         self.db = Database(self.config.db_path)
+
+        # Audit + backup are wired up BEFORE the schema is migrated so a one-time
+        # safety snapshot can be taken first: an upgrade then always has a
+        # rollback point, even though migrations run on the live DB. Both only
+        # need the db/config, not a migrated schema.
+        self.audit = AuditService(self.db)
+        self.backup = BackupService(self)
+        self.backup.maybe_backup_before_migration()  # never raises; fires only on an upgrade
+
         init_database(self.db)
 
-        # Services
-        self.audit = AuditService(self.db)
+        # Services that rely on the migrated schema
         self.auth = AuthService(self.db, self.audit)
         self.company = CompanyService(self.db, self.audit)
-        self.backup = BackupService(self)
         # Daily automatic backup (safe no-op if one already ran today)
         try:
             self.backup.maybe_auto_backup()
