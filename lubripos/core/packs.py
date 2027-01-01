@@ -10,13 +10,22 @@ from __future__ import annotations
 
 def split_packs(qty, units_per_carton) -> tuple[int, int]:
     """Return (cartons, loose_pieces) for a piece count. units_per_carton < 2
-    means the product isn't sold in cartons -> (0, qty). A negative count (stock
-    owed to the warehouse) is returned whole as loose pieces -> (0, qty)."""
+    means the product isn't sold in cartons -> (0, qty).
+
+    A negative count (oversold / stock owed to the warehouse) is split the same
+    way as a positive one, with the sign carried onto BOTH parts, e.g. -15 @
+    12/ctn -> (-1, -3). We split abs(qty) and re-apply the sign rather than use
+    divmod directly, because Python's floor-division would report -15 as
+    (-2, +9) — mathematically valid but nonsense to a shopkeeper. Carrying the
+    sign on both parts keeps cartons*upc + loose == qty, so column totals add
+    up."""
     upc = max(1, int(units_per_carton or 1))
     q = int(qty or 0)
-    if q < 0 or upc <= 1:
+    if upc <= 1:
         return 0, q
-    return divmod(q, upc)
+    sign = -1 if q < 0 else 1
+    cartons, loose = divmod(abs(q), upc)
+    return sign * cartons, sign * loose
 
 
 def name_with_pack(name, pack_size) -> str:
@@ -36,14 +45,21 @@ def name_with_pack(name, pack_size) -> str:
 
 def fmt_packs(qty, units_per_carton) -> str:
     """Human display of a piece count as cartons + loose pieces.
-    upc<2 -> just the number (e.g. drums, loose items)."""
+    upc<2 -> just the number (e.g. drums, loose items).
+
+    Negative (oversold) stock is shown the same way as positive, with a single
+    leading minus that covers the whole amount. When both parts are present the
+    amount is wrapped in parentheses -> "-(1 ctn + 3 pc)" so the sign can't be
+    misread as applying only to the cartons."""
     upc = max(1, int(units_per_carton or 1))
     q = int(qty or 0)
-    if q < 0 or upc <= 1:      # negative (warehouse-owed) shown as a plain number
+    if upc <= 1:
         return str(q)
-    cartons, loose = divmod(q, upc)
+    sign = "-" if q < 0 else ""
+    cartons, loose = divmod(abs(q), upc)
     if cartons and loose:
-        return f"{cartons} ctn + {loose} pc"
+        body = f"{cartons} ctn + {loose} pc"
+        return f"-({body})" if sign else body
     if cartons:
-        return f"{cartons} ctn"
-    return f"{loose} pc"
+        return f"{sign}{cartons} ctn"
+    return f"{sign}{loose} pc"

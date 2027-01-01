@@ -21,6 +21,7 @@ from ..controllers.product_controller import ProductController
 from ..services.column_presets import ColumnPresetStore
 from .column_select_dialog import ColumnSelectDialog
 from .product_edit_dialog import ProductEditDialog
+from .opening_stock_dialog import OpeningStockDialog
 from .security_prompt import require_admin_password
 from .stock_adjust_dialog import StockAdjustDialog
 from .list_common import PagedListMixin, export_report
@@ -40,8 +41,10 @@ COLUMNS = [
     ("Sale", "sale_price", True, True),
     ("Margin %", None, False, True),
     ("Stock", "stock", False, True),
+    ("Opening", "opening", False, True),    # baseline; double-click to correct
     ("", None, False, False),          # per-row Save button (price-edit mode)
 ]
+_OPENING_COL = 12
 _LOW_STOCK_TINT = QColor(180, 60, 60, 60)
 _NEG_STOCK_TINT = QColor(220, 38, 38, 90)   # stronger red: stock is below zero
 
@@ -170,13 +173,13 @@ class ProductsView(PagedListMixin, QWidget):
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(45)
-        # Order Barcode Brand Categ Name Pack Units Series Purch Sale Margin Stock Save
-        self._col_widths = [60, 130, 100, 130, 240, 70, 75, 110, 95, 95, 80, 110, 90]
+        # Order Barcode Brand Categ Name Pack Units Series Purch Sale Margin Stock Opening Save
+        self._col_widths = [60, 130, 100, 130, 240, 70, 75, 110, 95, 95, 80, 110, 95, 90]
         for _c, _w in enumerate(self._col_widths):
             self.table.setColumnWidth(_c, _w)
         hdr.sectionClicked.connect(
             lambda col: self._toggle_sort(COLUMNS[col][1]))
-        self.table.doubleClicked.connect(lambda: self._edit_selected())
+        self.table.doubleClicked.connect(self._on_double_click)
         root.addWidget(self.table, 1)
 
         # footer: actions + pagination
@@ -187,6 +190,12 @@ class ProductsView(PagedListMixin, QWidget):
         adjust_btn = QPushButton("Adjust stock")
         adjust_btn.setObjectName("Secondary")
         adjust_btn.clicked.connect(self._adjust_selected)
+        opening_btn = QPushButton("Correct opening")
+        opening_btn.setObjectName("Secondary")
+        opening_btn.setToolTip("Fix a product's opening stock; current count "
+                               "shifts by the same difference only "
+                               "(or double-click the Opening cell)")
+        opening_btn.clicked.connect(self._correct_opening_selected)
         self.del_btn = QPushButton("Deactivate")
         self.del_btn.setObjectName("Secondary")
         self.del_btn.clicked.connect(self._delete_selected)
@@ -202,6 +211,7 @@ class ProductsView(PagedListMixin, QWidget):
         self.undo_btn.clicked.connect(self._do_undo)
         footer.addWidget(edit_btn)
         footer.addWidget(adjust_btn)
+        footer.addWidget(opening_btn)
         footer.addWidget(self.del_btn)
         footer.addWidget(self.hard_del_btn)
         footer.addSpacing(12)
@@ -363,6 +373,7 @@ class ProductsView(PagedListMixin, QWidget):
                 self.controller.fmt(p["sale_price_minor"]),
                 _margin_text(p["purchase_price_minor"], p["sale_price_minor"]),
                 fmt_packs(p["stock_qty"], p.get("units_per_carton")),
+                fmt_packs(p.get("opening_stock_qty") or 0, p.get("units_per_carton")),
                 "",  # Save (used only in price-edit mode)
             ]
             if self._edit_prices:
@@ -371,7 +382,7 @@ class ProductsView(PagedListMixin, QWidget):
                 values[0] = values[8] = values[9] = values[10] = ""
             for c, val in enumerate(values):
                 item = QTableWidgetItem(val)
-                if c in (0, 6, 8, 9, 10, 11):   # Order + Units/CTN + money/qty, right-aligned
+                if c in (0, 6, 8, 9, 10, 11, 12):   # Order + Units/CTN + money/qty/opening, right-aligned
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if c == 0:
                     item.setData(Qt.UserRole, p["id"])  # stash product id
@@ -541,6 +552,31 @@ class ProductsView(PagedListMixin, QWidget):
             if before is not None:
                 self._set_undo("edit product",
                                lambda: self.controller.restore(pid, before))
+
+    def _on_double_click(self, index) -> None:
+        """Double-click the Opening cell to correct opening stock; anywhere else
+        opens the full product editor (unchanged behaviour)."""
+        if index.isValid() and index.column() == _OPENING_COL:
+            self._correct_opening_selected()
+        else:
+            self._edit_selected()
+
+    def _correct_opening_selected(self) -> None:
+        pid = self._selected_id()
+        if pid is None:
+            QMessageBox.information(self, "Select a product", "Please select a row first.")
+            return
+        try:
+            old_opening = int(self.controller.get(pid).get("opening_stock_qty") or 0)
+        except Exception:
+            old_opening = None
+        if OpeningStockDialog(self.controller, pid).exec():
+            self._reload()
+            if old_opening is not None:
+                self._set_undo(
+                    "opening correction",
+                    lambda: self.controller.correct_opening(
+                        pid, old_opening, "Undo opening correction"))
 
     def _adjust_selected(self) -> None:
         pid = self._selected_id()

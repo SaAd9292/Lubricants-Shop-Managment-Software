@@ -14,7 +14,7 @@ from .connection import Database
 
 log = get_logger(__name__)
 
-CURRENT_VERSION = 36
+CURRENT_VERSION = 37
 
 
 def run_migrations(db: Database) -> None:
@@ -51,6 +51,7 @@ def run_migrations(db: Database) -> None:
     _migration_34_purchase_returns(db)
     _migration_35_money_transfers(db)
     _migration_36_supplier_adjustments(db)
+    _migration_37_opening_stock(db)
     db.execute(
         "INSERT INTO app_meta (key, value) VALUES ('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -499,6 +500,82 @@ def _migration_36_supplier_adjustments(db: Database) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS idx_supadj_date "
                "ON supplier_adjustments(adjust_date)")
     log.info("Migration: added supplier_adjustments table (manual balance corrections)")
+
+
+def _migration_37_opening_stock(db: Database) -> None:
+    """v37: products.opening_stock_qty — the baseline on-hand quantity a product
+    started from, BEFORE any recorded movement.
+
+    stock_qty stays the single live running counter (purchases add, sales
+    subtract). opening_stock_qty is a separate stored baseline so the Products
+    screen can SHOW an opening figure and let the owner correct a mistyped one
+    WITHOUT recomputing stock from scratch.
+
+    Invariant kept everywhere:
+        stock_qty == opening_stock_qty + net recorded movements
+
+    Backfill (existing DBs) reconstructs each product's opening the SAME way the
+    Product History / Stock reports already do — current stock minus every
+    recorded movement since the beginning (purchases, purchase returns, completed
+    sales, sale returns, and manual audit-logged stock changes). So the new
+    Opening column agrees with those reports from day one. Correcting opening
+    later is logged under a dedicated OPENING_CORRECTION audit action that those
+    reports deliberately ignore (they derive opening back from current stock), so
+    the correction flows through consistently with no double counting.
+
+    Purely additive: a new column + a one-time backfill; nothing is destroyed.
+    """
+    if _column_exists(db, "products", "opening_stock_qty"):
+        return
+    db.execute("ALTER TABLE products ADD COLUMN opening_stock_qty "
+               "INTEGER NOT NULL DEFAULT 0")
+
+    # Net movement per product from transaction tables (exact, complete).
+    tx_net = {
+        r["id"]: int(r["net"])
+        for r in db.query(
+            """SELECT p.id AS id,
+                 COALESCE((SELECT SUM(qty) FROM purchase_items
+                             WHERE product_id = p.id), 0)
+               - COALESCE((SELECT SUM(qty) FROM purchase_return_items
+                             WHERE product_id = p.id), 0)
+               - COALESCE((SELECT SUM(si.qty) FROM sale_items si
+                             JOIN sales s ON s.id = si.sale_id
+                            WHERE si.product_id = p.id
+                              AND s.status = 'completed'), 0)
+               + COALESCE((SELECT SUM(qty) FROM sale_return_items
+                             WHERE product_id = p.id), 0) AS net
+               FROM products p""")
+    }
+    # Manual stock changes live only in the audit log (stock-take ADJUST_STOCK
+    # rows, and product-form UPDATE rows that carry stock_from/stock_to — older
+    # edits predate that and simply read as no delta, same as the reports).
+    import json as _json
+    audit_net: dict[int, int] = {}
+    for r in db.query(
+            "SELECT entity_id AS pid, action, details FROM audit_logs "
+            "WHERE entity_type = 'product' AND action IN ('ADJUST_STOCK','UPDATE')"):
+        try:
+            d = _json.loads(r["details"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if r["action"] == "ADJUST_STOCK":
+            delta = int(d.get("delta") or 0)
+        elif "stock_from" in d and "stock_to" in d:
+            delta = int(d["stock_to"]) - int(d["stock_from"])
+        else:
+            delta = 0
+        if delta and r["pid"] is not None:
+            audit_net[r["pid"]] = audit_net.get(r["pid"], 0) + delta
+
+    with db.transaction() as conn:
+        for row in conn.execute("SELECT id, stock_qty FROM products").fetchall():
+            pid = row["id"]
+            net = tx_net.get(pid, 0) + audit_net.get(pid, 0)
+            opening = int(row["stock_qty"]) - net
+            conn.execute("UPDATE products SET opening_stock_qty = ? WHERE id = ?",
+                         (opening, pid))
+    log.info("Migration: added products.opening_stock_qty and backfilled openings")
 
 
 def _migration_35_money_transfers(db: Database) -> None:

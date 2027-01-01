@@ -34,6 +34,19 @@ def main() -> int:
     check(fmt_packs(9, 12) == "9 pc", "fmt loose only")
     check(fmt_packs(5, 1) == "5", "fmt loose/drum = plain number")
 
+    print("\n[packs] negative (oversold) stock keeps the sign on both parts")
+    check(split_packs(-15, 12) == (-1, -3), "-15 @ 12/ctn = (-1 ctn, -3 loose)")
+    check(split_packs(-24, 12) == (-2, 0), "-24 @ 12/ctn = (-2 ctn, 0 loose)")
+    check(split_packs(-5, 12) == (0, -5), "-5 @ 12/ctn = (0 ctn, -5 loose)")
+    check(split_packs(-7, 1) == (0, -7), "upc 1 -> all loose, signed")
+    # the split still reconstructs the original piece count
+    c, l = split_packs(-15, 12)
+    check(c * 12 + l == -15, "cartons*upc + loose == qty for negatives")
+    check(fmt_packs(-15, 12) == "-(1 ctn + 3 pc)", "fmt negative wraps the whole amount")
+    check(fmt_packs(-24, 12) == "-2 ctn", "fmt negative whole cartons")
+    check(fmt_packs(-5, 12) == "-5 pc", "fmt negative loose only")
+    check(fmt_packs(-7, 1) == "-7", "fmt negative drum = plain number")
+
     print("\n[packs] name_with_pack folds pack size into the name")
     check(name_with_pack("S-oil 0W-20", "4 L") == "S-oil 0W-20 4L", "appends '4L' (space removed)")
     check(name_with_pack("S-oil 0W-20 4L", "4 L") == "S-oil 0W-20 4L", "idempotent — no double append")
@@ -49,6 +62,12 @@ def main() -> int:
                "purchase_price_minor": 673728, "sale_price_minor": 686441})
     ps.create({"name": "DOT-3 500ML", "units_per_carton": 1, "stock_qty": 5,
                "purchase_price_minor": 130850, "sale_price_minor": 150000})
+    # oversold line: -15 @ 12/ctn should report as -1 ctn / -3 loose in the report.
+    # create() rightly blocks negative opening stock, so drive it negative the way
+    # real life does (overselling) by writing the piece count directly.
+    over_id = ps.create({"name": "Oversold 1L", "units_per_carton": 12, "stock_qty": 0,
+                         "purchase_price_minor": 100000, "sale_price_minor": 120000})
+    ctx.db.execute("UPDATE products SET stock_qty = -15 WHERE id = ?", (over_id,))
     rep = ReportService(ctx.db).stock()
     labels = [c["label"] for c in rep["columns"]]
     check("Cartons" in labels and "Loose" in labels and "Pcs/CTR" in labels,
@@ -61,11 +80,19 @@ def main() -> int:
     check(row["value"] == 19 * 673728, "row value at cost = 19 x 6,737.28 = 128,008.32")
     check(row["sale_value"] == 19 * 686441, "row value at sale = 19 x sale price")
 
+    neg = next(r for r in rep["rows"] if r["name"].startswith("Oversold 1L"))
+    check(neg["cartons"] == -1 and neg["loose"] == -3,
+          "oversold row split = -1 ctn / -3 loose (both signed)")
+    check(neg["cartons"] * 12 + neg["loose"] == -15,
+          "oversold cartons+loose reconstruct -15 pcs")
+
     summ = {s["label"]: s["value"] for s in rep["summary"]}
-    check(summ["Total stock value (at cost)"] == 19 * 673728 + 5 * 130850,
-          "total-at-cost sums both products")
-    check(summ["Total stock value (at sale)"] == 19 * 686441 + 5 * 150000,
-          "total-at-sale sums both products")
+    check(summ["Total stock value (at cost)"] == 19 * 673728 + 5 * 130850 + -15 * 100000,
+          "total-at-cost sums all products (oversold reduces it)")
+    check(summ["Total stock value (at sale)"] == 19 * 686441 + 5 * 150000 + -15 * 120000,
+          "total-at-sale sums all products (oversold reduces it)")
+    check(summ.get("Products with negative stock") == 1,
+          "summary counts the one oversold product")
 
     print("\n[packs] buying by the carton adds the right piece count")
     # The purchase dialog converts '2 ctn' of a 12/ctn product to 24 pieces; the

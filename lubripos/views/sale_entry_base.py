@@ -35,7 +35,10 @@ from .entry_common import (
 
 log = get_logger(__name__)
 
-CART_COLS = ["Product", "Qty", "Amount", "Line total", ""]
+# Default cart columns. A subclass may override CART_COLS (see POSView, which adds
+# a per-row Piece/Carton selector column); everything downstream reads
+# self.CART_COLS so the extra column flows through without further changes.
+_DEFAULT_CART_COLS = ["Product", "Qty", "Amount", "Line total", ""]
 
 # (display label, stored payment_method value) — cash-only shop.
 PAYMENT_METHODS = [
@@ -63,7 +66,7 @@ class EntryMetrics:
     cart_row_h: int
     cart_header_h: int
     cart_num_w: int                         # row-number column
-    cart_cols: tuple[int, int, int, int]    # Qty, Amount, Line total, ✕
+    cart_cols: tuple[int, ...]              # widths of every column after Product
     discount_w: int
     reset_w: int
     save_size: tuple[int, int]
@@ -77,6 +80,7 @@ class SaleEntryBase(ProductEntryMixin, QWidget):
     HINT: str
     EXTRA_QSS = ""
     KEEP_UNIT = False           # keep Piece/Carton as chosen after adding a line
+    CART_COLS = _DEFAULT_CART_COLS   # subclasses may add columns (e.g. a unit col)
 
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
@@ -289,6 +293,7 @@ class SaleEntryBase(ProductEntryMixin, QWidget):
         item_row.addSpacing(8)
         _qty_lbl = QLabel(tr("Qty"))
         _qty_lbl.setFixedHeight(m.row_h)
+        self._qty_label = _qty_lbl      # kept so a subclass can hide the entry Qty
         item_row.addWidget(_qty_lbl)
         item_row.addWidget(self.qty)
         item_row.addWidget(self.unit)
@@ -321,9 +326,9 @@ class SaleEntryBase(ProductEntryMixin, QWidget):
         self.flash.setWordWrap(True)
 
         # Traditional fixed-height product grid (read-only; row numbers; red ✕).
-        self.cart = DataTable(0, len(CART_COLS))
+        self.cart = DataTable(0, len(self.CART_COLS))
         self.cart.placeholder = ""               # no empty-state illustration
-        self.cart.setHorizontalHeaderLabels([tr(c) for c in CART_COLS])
+        self.cart.setHorizontalHeaderLabels([tr(c) for c in self.CART_COLS])
         self.cart.setAlternatingRowColors(False)
         self.cart.setShowGrid(True)
         vh = self.cart.verticalHeader()
@@ -618,7 +623,7 @@ class SaleEntryBase(ProductEntryMixin, QWidget):
             self._cart_changed()
 
     def _on_cell(self, row: int, col: int) -> None:
-        if col == len(CART_COLS) - 1:
+        if col == len(self.CART_COLS) - 1:
             self._remove_line(row)
 
     @staticmethod

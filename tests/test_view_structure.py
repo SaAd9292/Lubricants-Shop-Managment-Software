@@ -96,6 +96,11 @@ EXPECTED = [
     ("purchases_view.py", "_ReturnEditDialog", ["values"]),
     ("quick_price_dialog.py", "QuickPriceDialog",
      ["_refresh_products", "_resolve", "_take", "eventFilter", "_save"]),
+    ("products_view.py", "ProductsView",
+     ["_build_ui", "_populate", "_on_double_click", "_edit_selected",
+      "_adjust_selected", "_correct_opening_selected", "_delete_selected"]),
+    ("opening_stock_dialog.py", "OpeningStockDialog",
+     ["_build_ui", "_new_opening", "_update_preview", "_save"]),
 ]
 
 

@@ -36,6 +36,7 @@ _SORT_COLUMNS = {
     "sale_price": "p.sale_price_minor",
     "purchase_price": "p.purchase_price_minor",
     "stock": "p.stock_qty",
+    "opening": "p.opening_stock_qty",
     "updated_at": "p.updated_at",
     "sort_order": "brand_name, p.sort_order",   # group by brand, then per-brand order
 }
@@ -145,6 +146,10 @@ class ProductService:
     # -- writes -------------------------------------------------------
     def create(self, data: dict[str, Any], *, user_id: int | None = None) -> int:
         clean = self._validate(data, creating=True)
+        # The very first on-hand quantity IS the opening stock — store it as the
+        # baseline so the Products screen can show/correct it later. It is NOT a
+        # live counter; purchases/sales move stock_qty, never this.
+        clean["opening_stock_qty"] = int(clean.get("stock_qty", 0) or 0)
         # Column names are interpolated into the SQL string, but this is safe:
         # _validate() keeps only keys from the _EDITABLE whitelist, so no
         # user-controlled text reaches the column list. VALUES are always bound
@@ -273,6 +278,49 @@ class ProductService:
         log.info("Adjusted stock product id=%s %s->%s (%s)",
                  product_id, old_qty, new_qty, reason)
         return new_qty
+
+    def correct_opening_stock(self, product_id: int, new_opening: int, reason: str,
+                              *, user_id: int | None = None) -> dict[str, int]:
+        """Correct a product's OPENING stock (e.g. a mistyped +1 that should have
+        been -1), WITHOUT disturbing the recorded purchases/sales/returns.
+
+        Opening stock is the baseline the product started from. Current stock is a
+        running counter over that baseline, so fixing the baseline must shift the
+        current count by exactly the SAME difference and nothing more:
+
+            delta           = new_opening - old_opening
+            stock_qty      += delta        (one atomic step with the opening write)
+
+        Example: opening +1 -> -1 (delta -2) with 83 bought and 78 sold leaves
+        current stock at (1+83-78)=6 before and (−1+83-78)=4 after — the 83/78 are
+        untouched. A negative opening is allowed (stock owed to the warehouse).
+
+        Logged under its OWN audit action (OPENING_CORRECTION) that the Product
+        History / Stock reports ignore — those reconstruct opening backwards from
+        the current count, so the shift flows through consistently with no double
+        counting. Returns the before/after figures for the UI.
+        """
+        product = self.get(product_id)  # raises NotFoundError if missing
+        new_opening = int(new_opening)
+        old_opening = int(product.get("opening_stock_qty") or 0)
+        old_stock = int(product["stock_qty"])
+        delta = new_opening - old_opening
+        result = {"opening_from": old_opening, "opening_to": new_opening,
+                  "stock_from": old_stock, "stock_to": old_stock + delta,
+                  "delta": delta}
+        if delta == 0:
+            return result          # nothing changed — no write, no audit spam
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE products SET opening_stock_qty = ?, stock_qty = stock_qty + ? "
+                "WHERE id = ?",
+                (new_opening, delta, product_id))
+        self.audit.record(action="OPENING_CORRECTION", user_id=user_id,
+                          entity_type="product", entity_id=product_id,
+                          details={**result, "reason": (reason or "").strip()})
+        log.info("Corrected opening stock product id=%s opening %s->%s (stock %s->%s) (%s)",
+                 product_id, old_opening, new_opening, old_stock, old_stock + delta, reason)
+        return result
 
     # -- helpers ------------------------------------------------------
     def _build_where(self, search, category_id, brand_id, only_active, low_stock_only,

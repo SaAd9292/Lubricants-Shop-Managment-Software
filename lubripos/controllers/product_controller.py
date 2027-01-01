@@ -94,6 +94,15 @@ class ProductController(BaseController):
             lambda uid: self.products.adjust_stock(product_id, new_qty, reason, user_id=uid),
             "record.edit")
 
+    def correct_opening(self, product_id: int, new_opening: int,
+                        reason: str) -> tuple[bool, str, dict | None]:
+        """Correct a product's opening stock; the running count shifts by the
+        same difference only. Admin-gated like any other stock write."""
+        return self._guarded(
+            lambda uid: self.products.correct_opening_stock(
+                product_id, new_opening, reason, user_id=uid),
+            "record.edit")
+
     def delete(self, product_id: int) -> tuple[bool, str, int | None]:
         return self._guarded(
             lambda uid: self.products.set_active(product_id, False, user_id=uid) or product_id,

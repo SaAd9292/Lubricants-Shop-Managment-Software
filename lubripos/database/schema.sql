@@ -105,6 +105,13 @@ CREATE TABLE IF NOT EXISTS products (
     -- (sale price is never auto-changed).
     markup_bps          INTEGER NOT NULL DEFAULT 0 CHECK (markup_bps >= 0),
     stock_qty           INTEGER NOT NULL DEFAULT 0,  -- may go negative: shop can sell warehouse stock before its purchase is booked
+    -- Opening stock: the baseline on-hand quantity the product started from,
+    -- BEFORE any purchase/sale/return/adjustment. It is NOT a live counter —
+    -- stock_qty is. Invariant: stock_qty = opening_stock_qty + net recorded
+    -- movements. Correcting it (a mistyped opening) shifts stock_qty by the same
+    -- difference, so the running count is never clobbered. May go negative
+    -- (stock owed to the distribution warehouse). See ProductService.correct_opening_stock.
+    opening_stock_qty   INTEGER NOT NULL DEFAULT 0,
     min_stock_level     INTEGER NOT NULL DEFAULT 0 CHECK (min_stock_level >= 0),
     -- Structured packing so the catalog can mirror a manufacturer price list.
     series              TEXT,                    -- product tier/line (Platinum, Gold, ...)
